@@ -108,6 +108,50 @@ class AdminDashboardService:
             for destination in self.destinations.get_all_active()
         ]
 
+    def create_destination(self, payload: dict) -> dict:
+        from app.api.errors import AdminAPIError
+
+        name = str(payload.get("name", "")).strip()
+        if len(name) < 2:
+            raise AdminAPIError(
+                status_code=400,
+                code="INVALID_DESTINATION",
+                message="Destination name must be at least 2 characters.",
+            )
+
+        existing = self.destinations.get_by_name_ci(name)
+        if existing is not None:
+            if existing.is_active:
+                raise AdminAPIError(
+                    status_code=409,
+                    code="DESTINATION_EXISTS",
+                    message=f"Destination '{existing.name}' already exists.",
+                )
+            destination = self.destinations.reactivate(
+                existing,
+                name=name,
+                destination_type=payload["destination_type"],
+                latitude=payload.get("latitude"),
+                longitude=payload.get("longitude"),
+            )
+        else:
+            destination = self.destinations.create(
+                name=name,
+                destination_type=payload["destination_type"],
+                latitude=payload.get("latitude"),
+                longitude=payload.get("longitude"),
+            )
+
+        return {
+            "id": destination.id,
+            "name": destination.name,
+            "destination_type": destination.destination_type,
+            "latitude": destination.latitude,
+            "longitude": destination.longitude,
+            "city": None,
+            "district": None,
+        }
+
     def create_package(self, payload: dict) -> dict:
         self._validate_addon_ids(payload.get("addOns", []))
         package = self.packages.create(self._package_model_data(payload))
