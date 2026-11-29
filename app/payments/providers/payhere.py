@@ -40,6 +40,9 @@ class PayHereProvider(PaymentProvider):
     name = "payhere"
 
     def __init__(self, merchant_id: str, merchant_secret: str, mode: str = "sandbox"):
+        merchant_id = (merchant_id or "").strip()
+        merchant_secret = (merchant_secret or "").strip()
+        mode = (mode or "sandbox").strip().lower()
         if not merchant_id or not merchant_secret:
             raise PaymentProviderError("PayHere merchant id and secret are required")
         if mode not in ("sandbox", "live"):
@@ -87,9 +90,9 @@ class PayHereProvider(PaymentProvider):
         c = request.customer
         fields = {
             "merchant_id": self._merchant_id,
-            "return_url": settings.CLIENT_RETURN_URL,
-            "cancel_url": settings.CLIENT_CANCEL_URL,
-            "notify_url": settings.PUBLIC_API_URL.rstrip("/") + self.notify_path,
+            "return_url": settings.CLIENT_RETURN_URL.strip(),
+            "cancel_url": settings.CLIENT_CANCEL_URL.strip(),
+            "notify_url": settings.PUBLIC_API_URL.strip().rstrip("/") + self.notify_path,
             "order_id": request.order_id,
             "items": request.description,
             "currency": currency,
