@@ -79,6 +79,7 @@ def session_factory():
 @pytest.fixture(autouse=True)
 def config(monkeypatch):
     monkeypatch.setattr(settings, "PAYMENT_PROVIDER", "payhere")
+    monkeypatch.setattr(settings, "PAYMENT_HOLD_ENABLED", False)
     monkeypatch.setattr(settings, "PAYHERE_MODE", "sandbox")
     monkeypatch.setattr(settings, "PAYHERE_MERCHANT_ID", MERCHANT_ID)
     monkeypatch.setattr(settings, "PAYHERE_MERCHANT_SECRET", SECRET)

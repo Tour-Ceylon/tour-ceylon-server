@@ -40,8 +40,13 @@ ALLOWED_INQUIRY_TRANSITIONS: dict[InquiryStatus, set[InquiryStatus]] = {
     InquiryStatus.CONVERTED_TO_BOOKING: {InquiryStatus.CANCELLED},
     InquiryStatus.CANCELLED: set(),
 }
-# A guest may cancel on their own only before it becomes a confirmed booking.
-CUSTOMER_CANCELLABLE = {InquiryStatus.PENDING_CONTACT, InquiryStatus.CONTACTED, InquiryStatus.QUOTED}
+# A guest may cancel on their own before or after confirmation (triggers 0% hold-void or 24h/50% refund policy).
+CUSTOMER_CANCELLABLE = {
+    InquiryStatus.PENDING_CONTACT,
+    InquiryStatus.CONTACTED,
+    InquiryStatus.QUOTED,
+    InquiryStatus.CONVERTED_TO_BOOKING,
+}
 
 
 class BookingInquiryService:
@@ -180,7 +185,9 @@ class BookingInquiryService:
             logger.error(f"Error updating inquiry {inquiry_id}: {str(e)}")
             raise
 
-    def transition_status(self, db_inquiry: BookingInquiry, new_status: InquiryStatus) -> BookingInquiry:
+    def transition_status(
+        self, db_inquiry: BookingInquiry, new_status: InquiryStatus, *, by_customer: bool = False
+    ) -> BookingInquiry:
         """Move an inquiry to `new_status`: validate, provision/release, and create the in-app notification.
 
         The only place an inquiry status changes (admin and vendor endpoints and the
@@ -195,6 +202,26 @@ class BookingInquiryService:
                 detail=f"Cannot change an inquiry from '{current.value}' to '{new_status.value}'.",
             )
 
+        # Card hold: accepting charges the held card first, so a card that cannot be charged blocks the acceptance.
+        approving = new_status in (InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING) and current not in (
+            InquiryStatus.QUOTED,
+            InquiryStatus.CONVERTED_TO_BOOKING,
+        )
+        if approving:
+            from app.payments import notifications as payment_notifications
+            from app.payments import service as payment_service
+            from app.payments.constants import TargetType
+            from app.payments.errors import PaymentError
+
+            try:
+                paid_notice = payment_service.capture_for_target(
+                    self.db, TargetType.BOOKING_INQUIRY.value, db_inquiry.id
+                )
+            except PaymentError as exc:
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=exc.detail)
+        else:
+            paid_notice = None
+
         db_inquiry.status = new_status
         self.db.commit()
         self.db.refresh(db_inquiry)
@@ -206,17 +233,45 @@ class BookingInquiryService:
                 self.db.refresh(db_inquiry)
             except Exception as auto_ex:
                 logger.error(f"Error provisioning booking for {db_inquiry.reference}: {auto_ex}")
+            if paid_notice is not None:
+                try:
+                    # The stay's booking exists only now, so record the captured payment on it.
+                    payment_service.reapply_paid_status(self.db, TargetType.BOOKING_INQUIRY.value, db_inquiry.id)
+                except Exception as pay_ex:
+                    logger.error(f"Could not record payment on booking for {db_inquiry.reference}: {pay_ex}")
+                payment_notifications.send_paid_notice(paid_notice)
         elif new_status == InquiryStatus.CANCELLED:
             try:
                 self._release_stay_bookings(db_inquiry)
             except Exception as rel_ex:
                 logger.error(f"Error releasing bookings for {db_inquiry.reference}: {rel_ex}")
+            self._release_card_hold(db_inquiry, rejected=not by_customer)
 
         # NOTIF-1: the customer's in-app notification for this change.
         self._notify_status(db_inquiry, new_status)
         if db_inquiry.status != new_status:  # provisioning moved a quote straight to a booking
             self._notify_status(db_inquiry, db_inquiry.status)
         return db_inquiry
+
+    def _release_card_hold(self, db_inquiry: BookingInquiry, *, rejected: bool = True) -> None:
+        """Void a held card (100% free) or refund a captured payment per the 24h / 50% policy."""
+        try:
+            from app.payments import notifications as payment_notifications
+            from app.payments import service as payment_service
+            from app.payments.constants import TargetType, VoidReason
+
+            reason = VoidReason.REJECTED if rejected else VoidReason.CANCELLED
+            notice = payment_service.refund_for_target(
+                self.db,
+                TargetType.BOOKING_INQUIRY.value,
+                db_inquiry.id,
+                reason=reason,
+                full_refund=rejected,
+            )
+            if notice is not None:
+                payment_notifications.send_release_notice(notice)
+        except Exception as pay_ex:
+            logger.error(f"Could not release/refund payment for {db_inquiry.reference}: {pay_ex}")
 
     def _notify_status(self, db_inquiry: BookingInquiry, status_value: InquiryStatus) -> None:
         try:
@@ -284,7 +339,7 @@ class BookingInquiryService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This request is already confirmed. Please contact support to change or cancel it.",
             )
-        self.transition_status(db_inquiry, InquiryStatus.CANCELLED)
+        self.transition_status(db_inquiry, InquiryStatus.CANCELLED, by_customer=True)
         return self.get_public_view(reference)
 
     def create_quote_request(self, data: QuoteRequestCreate) -> BookingInquiryResponse:

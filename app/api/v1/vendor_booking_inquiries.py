@@ -244,18 +244,18 @@ def update_vendor_inquiry_status(
 
     st_val = getattr(inq.status, "value", str(inq.status)).lower()
 
-    # The first time a request is approved the guest is emailed (a stay gets a secure pay link).
+    # The first time a request is approved, email the guest in the background so PATCH /status returns fast.
     if target in (InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING) and not was_approved:
-        try:
-            notify_inquiry_approved(db, inq)
-            logger.info(f"Dispatched confirmation email for inquiry {inq.reference}")
-        except Exception as ex:
-            logger.error(f"Error sending email for inquiry {inq.reference}: {ex}")
+        from app.services.inquiry_approval import notify_inquiry_approved_async
+        notify_inquiry_approved_async(inq.id)
+
+    latest_pay_status = service._latest_payment_status(inq.id)
 
     return {
         "id": str(inq.id),
         "reference": inq.reference,
         "status": st_val,
+        "paymentStatus": latest_pay_status,
         "firstName": inq.first_name,
         "lastName": inq.last_name,
         "email": inq.email,

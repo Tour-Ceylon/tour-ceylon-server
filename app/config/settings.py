@@ -87,6 +87,14 @@ class Settings(BaseSettings):
     # How long the emailed "pay for your stay" link works, in hours
     PAYMENT_LINK_TTL_HOURS: int = 72
 
+    # Hold on Card: authorise at checkout, capture when the vendor/team confirms, void if they reject.
+    # Needs "Hold on Card" enabled on the PayHere merchant account.
+    PAYMENT_HOLD_ENABLED: bool = False
+    # How long a vendor/team has to answer before the hold is released (PayHere keeps a hold for 7 days).
+    PAYMENT_HOLD_SLA_HOURS: int = 48
+    # Shared secret for the scheduler (e.g. Vercel Cron) that calls POST /payments/holds/release.
+    CRON_SECRET: Optional[str] = None
+
     # ---------------------------------------------------
     # EMAIL / NOTIFICATIONS
     # ---------------------------------------------------

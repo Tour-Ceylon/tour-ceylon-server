@@ -1,11 +1,18 @@
+import base64
 import hashlib
 import hmac
+import logging
+import threading
+import time
 from decimal import Decimal, InvalidOperation
-from typing import Mapping
+from typing import Any, Dict, Mapping, Optional
 from urllib.parse import parse_qsl
+
+import httpx
 
 from app.config.settings import settings
 from app.payments.base import (
+    CaptureResult,
     CheckoutInstructions,
     CheckoutRequest,
     NormalizedPaymentEvent,
@@ -14,17 +21,29 @@ from app.payments.base import (
 )
 from app.payments.constants import PaymentStatus
 
+logger = logging.getLogger("app.payments")
+
 SANDBOX_URL = "https://sandbox.payhere.lk/pay/checkout"
 LIVE_URL = "https://www.payhere.lk/pay/checkout"
+SANDBOX_AUTHORIZE_URL = "https://sandbox.payhere.lk/pay/authorize"
+LIVE_AUTHORIZE_URL = "https://www.payhere.lk/pay/authorize"
+SANDBOX_API = "https://sandbox.payhere.lk/merchant/v1"
+LIVE_API = "https://www.payhere.lk/merchant/v1"
 SUPPORTED_CURRENCIES = frozenset({"LKR", "USD", "GBP", "EUR", "AUD"})
+API_TIMEOUT_SECONDS = 45.0
 
 STATUS_CODE_MAP = {
+    "3": PaymentStatus.AUTHORIZED,
     "2": PaymentStatus.SUCCEEDED,
     "0": PaymentStatus.PENDING,
     "-1": PaymentStatus.CANCELLED,
     "-2": PaymentStatus.FAILED,
     "-3": PaymentStatus.CHARGEDBACK,
 }
+
+# OAuth tokens live about ten minutes; one is shared by every request in this process.
+_token_lock = threading.Lock()
+_token_cache: Dict[str, Any] = {"token": None, "expires_at": 0.0, "key": None}
 
 
 def _md5_upper(value: str) -> str:
@@ -39,7 +58,14 @@ def format_amount(amount: Decimal) -> str:
 class PayHereProvider(PaymentProvider):
     name = "payhere"
 
-    def __init__(self, merchant_id: str, merchant_secret: str, mode: str = "sandbox"):
+    def __init__(
+        self,
+        merchant_id: str,
+        merchant_secret: str,
+        mode: str = "sandbox",
+        app_id: Optional[str] = None,
+        app_secret: Optional[str] = None,
+    ):
         merchant_id = (merchant_id or "").strip()
         merchant_secret = (merchant_secret or "").strip()
         mode = (mode or "sandbox").strip().lower()
@@ -50,13 +76,28 @@ class PayHereProvider(PaymentProvider):
         self._merchant_id = merchant_id
         self._secret_md5 = _md5_upper(merchant_secret)
         self._mode = mode
+        self._app_id = (app_id or "").strip()
+        self._app_secret = (app_secret or "").strip()
 
     def __repr__(self) -> str:  # never expose the secret
         return f"PayHereProvider(merchant_id={self._merchant_id!r}, mode={self._mode!r})"
 
     @property
+    def supports_hold(self) -> bool:  # type: ignore[override]
+        # Holds are captured and voided through the Merchant API, which needs the app credentials.
+        return bool(self._app_id and self._app_secret)
+
+    @property
     def checkout_url(self) -> str:
         return SANDBOX_URL if self._mode == "sandbox" else LIVE_URL
+
+    @property
+    def authorize_url(self) -> str:
+        return SANDBOX_AUTHORIZE_URL if self._mode == "sandbox" else LIVE_AUTHORIZE_URL
+
+    @property
+    def api_base(self) -> str:
+        return SANDBOX_API if self._mode == "sandbox" else LIVE_API
 
     @property
     def notify_path(self) -> str:
@@ -72,7 +113,9 @@ class PayHereProvider(PaymentProvider):
             f"{self._merchant_id}{order_id}{amount}{currency}{status_code}{self._secret_md5}"
         )
 
-    def create_checkout(self, request: CheckoutRequest) -> CheckoutInstructions:
+    # ── checkout / authorize forms ────────────────────────────────────────────
+
+    def _form_fields(self, request: CheckoutRequest) -> Dict[str, str]:
         currency = (request.currency or "").upper()
         if currency not in SUPPORTED_CURRENCIES:
             raise PaymentProviderError(
@@ -88,7 +131,7 @@ class PayHereProvider(PaymentProvider):
 
         amount = format_amount(request.amount)
         c = request.customer
-        fields = {
+        return {
             "merchant_id": self._merchant_id,
             "return_url": settings.CLIENT_RETURN_URL.strip(),
             "cancel_url": settings.CLIENT_CANCEL_URL.strip(),
@@ -108,7 +151,129 @@ class PayHereProvider(PaymentProvider):
             "custom_2": request.internal_reference,
             "hash": self.checkout_hash(request.order_id, amount, currency),
         }
-        return CheckoutInstructions(url=self.checkout_url, method="POST", fields=fields)
+
+    def create_checkout(self, request: CheckoutRequest) -> CheckoutInstructions:
+        return CheckoutInstructions(url=self.checkout_url, method="POST", fields=self._form_fields(request))
+
+    def create_authorization(self, request: CheckoutRequest) -> CheckoutInstructions:
+        """Hold on Card: same signed form as a checkout, posted to the authorize endpoint."""
+        if not self.supports_hold:
+            raise PaymentProviderError("Card holds need PAYHERE_APP_ID and PAYHERE_APP_SECRET")
+        return CheckoutInstructions(url=self.authorize_url, method="POST", fields=self._form_fields(request))
+
+    # ── Merchant API (capture, void) ──────────────────────────────────────────
+
+    def _access_token(self) -> str:
+        key = f"{self._mode}:{self._app_id}"
+        with _token_lock:
+            if (
+                _token_cache["token"]
+                and _token_cache["key"] == key
+                and _token_cache["expires_at"] > time.time() + 30
+            ):
+                return _token_cache["token"]
+
+            basic = base64.b64encode(f"{self._app_id}:{self._app_secret}".encode("utf-8")).decode("ascii")
+            try:
+                response = httpx.post(
+                    f"{self.api_base}/oauth/token",
+                    headers={"Authorization": f"Basic {basic}", "Content-Type": "application/x-www-form-urlencoded"},
+                    data={"grant_type": "client_credentials"},
+                    timeout=API_TIMEOUT_SECONDS,
+                )
+            except httpx.HTTPError as exc:
+                raise PaymentProviderError(f"Could not reach PayHere: {type(exc).__name__}")
+            if response.status_code != 200:
+                raise PaymentProviderError("PayHere rejected the app credentials (check PAYHERE_APP_ID/SECRET and domain)")
+            payload = response.json()
+            token = payload.get("access_token")
+            if not token:
+                raise PaymentProviderError("PayHere did not return an access token")
+            _token_cache.update(
+                token=token,
+                key=key,
+                expires_at=time.time() + float(payload.get("expires_in") or 300),
+            )
+            return token
+
+    def _merchant_post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        """POST to the Merchant API. Returns the JSON body, raises PaymentProviderError otherwise."""
+        token = self._access_token()
+        try:
+            response = httpx.post(
+                f"{self.api_base}{path}",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json=body,
+                timeout=API_TIMEOUT_SECONDS,
+            )
+        except httpx.HTTPError as exc:
+            raise PaymentProviderError(f"Could not reach PayHere: {type(exc).__name__}")
+
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        if response.status_code == 401:
+            _token_cache.update(token=None, expires_at=0.0)  # force a fresh token next time
+        if response.status_code != 200 or str(data.get("status")) != "1":
+            message = str(data.get("msg") or f"HTTP {response.status_code}")
+            raise PaymentProviderError(f"PayHere declined the request: {message}")
+        return data
+
+    def capture(self, authorization_token: str, amount: Decimal, note: str = "") -> CaptureResult:
+        if not authorization_token:
+            raise PaymentProviderError("There is no card hold to capture")
+        body: Dict[str, Any] = {
+            "authorization_token": authorization_token,
+            "amount": float(Decimal(amount).quantize(Decimal("0.01"))),
+        }
+        if note:
+            body["deduction_details"] = note[:200]
+        try:
+            data = self._merchant_post("/payment/capture", body)
+        except PaymentProviderError as exc:
+            if "already captured" in str(exc).lower():
+                logger.info("PayHere reports authorization already captured; treating capture as succeeded")
+                return CaptureResult(provider_payment_id=None, message=str(exc))
+            raise
+        details = data.get("data") or {}
+        payment_id = details.get("payment_id")
+        return CaptureResult(
+            provider_payment_id=str(payment_id) if payment_id is not None else None,
+            message=str(data.get("msg") or ""),
+        )
+
+    def void(self, authorization_token: str, reason: str = "") -> None:
+        if not authorization_token:
+            raise PaymentProviderError("There is no card hold to release")
+        try:
+            self._merchant_post(
+                "/payment/refund",
+                {"authorization_token": authorization_token, "description": (reason or "Booking not confirmed")[:200]},
+            )
+        except PaymentProviderError as exc:
+            lowered = str(exc).lower()
+            if any(phrase in lowered for phrase in ("already refunded", "already voided", "already cancelled")):
+                logger.info("PayHere reports hold already released; treating void as succeeded")
+                return
+            raise
+
+    def refund(self, provider_payment_id: str, amount: Decimal, reason: str = "") -> None:
+        """Full or partial refund of a captured PayHere payment via /merchant/v1/payment/refund."""
+        if not provider_payment_id:
+            raise PaymentProviderError("There is no PayHere payment_id to refund")
+        if amount <= 0:
+            raise PaymentProviderError("Refund amount must be greater than zero")
+        self._merchant_post(
+            "/payment/refund",
+            {
+                "payment_id": str(provider_payment_id),
+                "description": (reason or "Booking cancelled")[:200],
+                "amount": format_amount(amount),
+            },
+        )
+
+    # ── webhook ───────────────────────────────────────────────────────────────
 
     def parse_and_verify_webhook(
         self, raw_body: bytes, headers: Mapping[str, str]
@@ -154,4 +319,5 @@ class PayHereProvider(PaymentProvider):
             status=STATUS_CODE_MAP.get(status_code or ""),
             status_code=status_code,
             raw=data,
+            authorization_token=(data.get("authorization_token") or None),
         )

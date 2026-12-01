@@ -1504,5 +1504,110 @@ www.trt.lk
             logger.error("Failed to send stay payment request for %s: %s", getattr(inquiry, "reference", "?"), str(e))
             return False
 
+    def send_payment_held(self, notice: any) -> bool:
+        """Tell the customer their card is on a 48h hold and has not been charged yet."""
+        if not self.smtp_configured:
+            logger.warning("SMTP not configured - cannot send payment held email")
+            return False
+        try:
+            msg = MIMEMultipart("alternative")
+            msg["From"] = self.email_from
+            msg["To"] = notice.customer_email
+            msg["Subject"] = f"Booking request received (card held, not charged) - REF: {notice.booking_reference}"
+
+            amount_str = f"{notice.amount:,.2f} {notice.currency}"
+            deadline = (
+                notice.respond_by.strftime("%B %d, %Y at %H:%M UTC")
+                if getattr(notice, "respond_by", None)
+                else "within 48 hours"
+            )
+            plain_body = (
+                f"Dear {notice.customer_name},\n\n"
+                f"We have placed a temporary hold of {amount_str} on your card for booking {notice.booking_reference}. "
+                "Your card has NOT been charged yet.\n\n"
+                f"Our partner will confirm availability by {deadline}. If confirmed, your card will be charged and you "
+                "will receive a receipt. If declined or unanswered, the hold is released automatically at no cost.\n\n"
+                "Cancellation policy after confirmation: Free 100% refund if cancelled 24+ hours before start; "
+                "50% refund if cancelled within 24 hours.\n\n"
+                f"Payment reference: {notice.order_id}\n\n"
+                "Warm regards,\nTravel Ready Tours Team"
+            )
+            content_html = f"""
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">Dear {_escape_html(notice.customer_name)},</p>
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">We have placed a temporary <strong>48-hour hold</strong> on your card. <strong>You have not been charged yet.</strong></p>
+              {_render_table([
+                  ("Booking reference", notice.booking_reference),
+                  ("Amount held", amount_str),
+                  ("Confirmation by", deadline),
+                  ("Payment reference", notice.order_id),
+              ])}
+              <p style="margin:18px 0 0;font-size:13px;line-height:1.7;color:#6b6257;">If your booking is declined or expires, the hold is automatically released. After confirmation: 100% refund if cancelled 24+ hours before start, or 50% refund within 24 hours.</p>
+              <p style="margin:24px 0 0;font-size:15px;line-height:1.9;">Warm regards,<br />Travel Ready Tours Team</p>
+            """
+            html_body = _build_email_shell(
+                overline="Travel Ready Tours",
+                title="Card hold placed (not charged)",
+                content_html=content_html,
+            )
+            msg.attach(MIMEText(plain_body, "plain"))
+            msg.attach(MIMEText(html_body, "html"))
+            self._send_message_smtp(msg)
+            return True
+        except Exception as e:
+            logger.error("Failed to send payment held email for %s: %s", getattr(notice, "booking_reference", "?"), str(e))
+            return False
+
+    def send_payment_released(self, notice: any) -> bool:
+        """Tell the customer a hold was released (0 charged) or a refund (100% / 50%) was initiated."""
+        if not self.smtp_configured:
+            logger.warning("SMTP not configured - cannot send payment released/refund email")
+            return False
+        try:
+            msg = MIMEMultipart("alternative")
+            msg["From"] = self.email_from
+            msg["To"] = notice.customer_email
+            amount_str = f"{notice.amount:,.2f} {notice.currency}"
+            reason = str(getattr(notice, "reason", "cancelled"))
+            is_refund = "24h" in reason or "refund" in reason
+            title = "Refund initiated" if is_refund else "Card hold released"
+            msg["Subject"] = f"{title} - REF: {notice.booking_reference}"
+
+            if reason == "cancelled_within_24h_50pct":
+                summary = f"Per our 24-hour cancellation policy, a 50% refund of {amount_str} has been initiated to your card."
+            elif is_refund:
+                summary = f"A full refund of {amount_str} has been initiated to your card."
+            else:
+                summary = f"The temporary hold of {amount_str} on your card has been released. You were not charged."
+
+            plain_body = (
+                f"Dear {notice.customer_name},\n\n"
+                f"{summary}\n\n"
+                f"Booking reference: {notice.booking_reference}\n"
+                f"Payment reference: {notice.order_id}\n\n"
+                "Warm regards,\nTravel Ready Tours Team"
+            )
+            content_html = f"""
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">Dear {_escape_html(notice.customer_name)},</p>
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">{_escape_html(summary)}</p>
+              {_render_table([
+                  ("Booking reference", notice.booking_reference),
+                  ("Amount", amount_str),
+                  ("Payment reference", notice.order_id),
+              ])}
+              <p style="margin:24px 0 0;font-size:15px;line-height:1.9;">Warm regards,<br />Travel Ready Tours Team</p>
+            """
+            html_body = _build_email_shell(
+                overline="Travel Ready Tours",
+                title=title,
+                content_html=content_html,
+            )
+            msg.attach(MIMEText(plain_body, "plain"))
+            msg.attach(MIMEText(html_body, "html"))
+            self._send_message_smtp(msg)
+            return True
+        except Exception as e:
+            logger.error("Failed to send release/refund email for %s: %s", getattr(notice, "booking_reference", "?"), str(e))
+            return False
+
 
 email_provider = EmailProvider()
