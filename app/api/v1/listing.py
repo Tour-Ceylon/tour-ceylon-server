@@ -1,11 +1,12 @@
 from typing import List
 from datetime import datetime
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Response, status, Query
 from sqlalchemy.orm import Session
 import math
 
 from app.config.database import get_db
+from app.core.cache import invalidate_listings_cache, public_listings_cache
 from app.repositories.listing_repo import ListingRepository
 from app.schemas.listing_schema import (
     ListingCreate,
@@ -42,6 +43,7 @@ async def create_listing(
     
     try:
         listing = listing_repo.create(listing_data)
+        invalidate_listings_cache()
         return listing
     except ValueError as e:
         raise HTTPException(
@@ -101,6 +103,7 @@ def get_listing(
 
 @router.get("/search", response_model=ListingListResponse)
 def search_listings_get(
+    response: Response,
     listing_type: ListingType | None = Query(None),
     destination_id: UUID | None = Query(None),
     location: str | None = Query(None),
@@ -118,7 +121,18 @@ def search_listings_get(
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
     """Search listings with filters (GET)"""
-    
+    cacheable = start_date is None and end_date is None
+    cache_key = (
+        f"search:{listing_type}:{destination_id}:{location}:{title}:"
+        f"{base_currency}:{adults}:{children}:{rooms}:{page}:{per_page}"
+    )
+    if cacheable:
+        cached = public_listings_cache.get(cache_key)
+        if cached is not None:
+            response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+            response.headers["X-Cache"] = "HIT"
+            return cached
+
     search_params = ListingSearchParams(
         listing_type=listing_type,
         destination_id=destination_id,
@@ -135,20 +149,25 @@ def search_listings_get(
         page=page,
         per_page=per_page
     )
-    
+
     listings, total_count = listing_repo.search(search_params)
-    
-    return ListingListResponse(
-        listings=listings,
+
+    result = ListingListResponse(
+        listings=[ListingResponse.model_validate(item) for item in listings],
         total=total_count,
         page=page,
         per_page=per_page,
         total_pages=math.ceil(total_count / per_page) if total_count > 0 else 0
     )
+    if cacheable:
+        public_listings_cache.set(cache_key, result, ttl_seconds=30.0)
+        response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+        response.headers["X-Cache"] = "MISS"
+    return result
 
 
 @router.post("/search", response_model=ListingListResponse)
-async def search_listings(
+def search_listings(
     search_params: ListingSearchParams,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -194,6 +213,7 @@ async def update_listing(
     
     try:
         updated_listing = listing_repo.update(listing_id, listing_data)
+        invalidate_listings_cache()
         return updated_listing
     except ValueError as e:
         raise HTTPException(
@@ -221,10 +241,11 @@ async def delete_listing(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Listing not found"
         )
+    invalidate_listings_cache()
 
 
 @router.patch("/{listing_id}/archive", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse)
-async def archive_listing(
+def archive_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -237,12 +258,12 @@ async def archive_listing(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Listing not found"
         )
-    
+    invalidate_listings_cache()
     return listing
 
 
 @router.patch("/{listing_id}/publish", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse)
-async def publish_listing(
+def publish_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -255,12 +276,12 @@ async def publish_listing(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Listing not found"
         )
-    
+    invalidate_listings_cache()
     return listing
 
 
 @router.patch("/{listing_id}/draft", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse)
-async def draft_listing(
+def draft_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -273,7 +294,7 @@ async def draft_listing(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Listing not found"
         )
-    
+    invalidate_listings_cache()
     return listing
 
 
@@ -384,12 +405,19 @@ async def get_listing_stats(
 
 
 @router.get("/slug/{slug}", response_model=ListingResponse)
-async def get_listing_by_slug(
+def get_listing_by_slug(
     slug: str,
+    response: Response,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
     """Get listing by slug"""
+    cache_key = f"listing:slug:{slug}"
+    cached = public_listings_cache.get(cache_key)
+    if cached is not None:
+        response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+        response.headers["X-Cache"] = "HIT"
+        return cached
 
     listing = listing_repo.get_by_slug(slug)
     if not listing or listing.status != ListingStatus.PUBLISHED or listing.is_active is not True:
@@ -398,16 +426,27 @@ async def get_listing_by_slug(
             detail="Listing not found"
         )
 
-    return listing
+    result = ListingResponse.model_validate(listing)
+    public_listings_cache.set(cache_key, result, ttl_seconds=30.0)
+    response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+    response.headers["X-Cache"] = "MISS"
+    return result
 
 
 @router.get("/{listing_id}", response_model=ListingResponse)
-async def get_listing(
+def get_listing(
     listing_id: UUID,
+    response: Response,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
     """Get published public listing by ID"""
+    cache_key = f"listing:id:{listing_id}"
+    cached = public_listings_cache.get(cache_key)
+    if cached is not None:
+        response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+        response.headers["X-Cache"] = "HIT"
+        return cached
 
     listing = listing_repo.get_by_id(listing_id)
     if not listing or listing.status != ListingStatus.PUBLISHED or listing.is_active is not True:
@@ -416,4 +455,8 @@ async def get_listing(
             detail="Listing not found"
         )
 
-    return listing
+    result = ListingResponse.model_validate(listing)
+    public_listings_cache.set(cache_key, result, ttl_seconds=30.0)
+    response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+    response.headers["X-Cache"] = "MISS"
+    return result

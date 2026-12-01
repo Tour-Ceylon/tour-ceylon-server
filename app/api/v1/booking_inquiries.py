@@ -362,13 +362,10 @@ def update_inquiry_status(
                 detail="Booking inquiry not found"
             )
 
-        # The first time a request is approved the guest is emailed (a stay gets a pay link).
+        # The first time a request is approved, email the guest in the background so PATCH /status returns fast.
         if body.status in approved and not was_approved:
-            try:
-                from app.services.inquiry_approval import notify_inquiry_approved
-                notify_inquiry_approved(db, db.query(BookingInquiry).filter(BookingInquiry.id == inquiry_id).first())
-            except Exception as email_error:
-                logger.error(f"Approval email failed for inquiry {inquiry_id}: {email_error}")
+            from app.services.inquiry_approval import notify_inquiry_approved_async
+            notify_inquiry_approved_async(inquiry_id)
         
         return inquiry
         

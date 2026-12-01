@@ -52,10 +52,20 @@ class NormalizedPaymentEvent:
     status: Optional[PaymentStatus]
     status_code: Optional[str]
     raw: Dict[str, Any]
+    # Present when the notification is for a Hold on Card authorisation.
+    authorization_token: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class CaptureResult:
+    provider_payment_id: Optional[str]
+    message: str = ""
 
 
 class PaymentProvider(ABC):
     name: str
+    # True when the provider can authorise a card now and capture it later.
+    supports_hold: bool = False
 
     @abstractmethod
     def create_checkout(self, request: CheckoutRequest) -> CheckoutInstructions:
@@ -67,5 +77,18 @@ class PaymentProvider(ABC):
     ) -> NormalizedPaymentEvent:
         ...
 
+    def create_authorization(self, request: CheckoutRequest) -> CheckoutInstructions:
+        """Start a card hold (authorise, do not charge)."""
+        raise NotImplementedError("This provider cannot hold cards")
+
+    def capture(self, authorization_token: str, amount: Decimal, note: str = "") -> CaptureResult:
+        """Take the money from a card hold. `amount` may be less than the held amount."""
+        raise NotImplementedError("This provider cannot hold cards")
+
+    def void(self, authorization_token: str, reason: str = "") -> None:
+        """Release a card hold without charging the customer."""
+        raise NotImplementedError("This provider cannot hold cards")
+
     def refund(self, provider_payment_id: str, amount: Decimal):
         raise NotImplementedError("Refunds are not implemented for this provider yet")
+

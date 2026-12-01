@@ -347,9 +347,44 @@ class TransportService:
                     status_code=409,
                     detail=f"Cannot transition transport booking status from {curr_status} to {target_status}."
                 )
+
+            paid_notice = None
+            if target_status == "confirmed" and curr_status == "pending":
+                from app.payments import service as payment_service
+                from app.payments.constants import TargetType
+                from app.payments.errors import PaymentError
+
+                try:
+                    paid_notice = payment_service.capture_for_target(
+                        self.db, TargetType.TRANSPORT_BOOKING.value, db_booking.id
+                    )
+                except PaymentError as exc:
+                    raise HTTPException(status_code=502, detail=exc.detail)
+
             db_booking.booking_status = target_status
             self.db.commit()
             self.db.refresh(db_booking)
+
+            if paid_notice is not None:
+                from app.payments import notifications as payment_notifications
+
+                payment_notifications.send_paid_notice(paid_notice)
+            elif target_status == "cancelled":
+                try:
+                    from app.payments import notifications as payment_notifications
+                    from app.payments import service as payment_service
+                    from app.payments.constants import TargetType, VoidReason
+
+                    release_notice = payment_service.refund_for_target(
+                        self.db,
+                        TargetType.TRANSPORT_BOOKING.value,
+                        db_booking.id,
+                        reason=VoidReason.CANCELLED,
+                    )
+                    if release_notice is not None:
+                        payment_notifications.send_release_notice(release_notice)
+                except Exception:
+                    pass
         return db_booking
 
     def update_booking_notes(self, booking_id: UUID, notes: str) -> Optional[TransportBooking]:

@@ -27,6 +27,29 @@ class PaymentRepository:
             stmt = stmt.with_for_update()
         return self.db.execute(stmt).scalar_one_or_none()
 
+    def get_by_idempotency_key(self, key: str, *, lock: bool = False) -> Optional[Payment]:
+        stmt = select(Payment).where(Payment.idempotency_key == key)
+        if lock:
+            stmt = stmt.with_for_update()
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_succeeded_for_target(
+        self, target_type: str, target_id: UUID, *, lock: bool = False
+    ) -> Optional[Payment]:
+        stmt = (
+            select(Payment)
+            .where(
+                Payment.target_type == target_type,
+                Payment.target_id == target_id,
+                Payment.status == "succeeded",
+            )
+            .order_by(Payment.created_at.desc())
+            .limit(1)
+        )
+        if lock:
+            stmt = stmt.with_for_update()
+        return self.db.execute(stmt).scalars().first()
+
     def has_succeeded_for_target(self, target_type: str, target_id: UUID) -> bool:
         stmt = (
             select(func.count())
@@ -38,6 +61,30 @@ class PaymentRepository:
             )
         )
         return self.db.execute(stmt).scalar_one() > 0
+
+    def get_held_for_target(
+        self, target_type: str, target_id: UUID, *, lock: bool = False
+    ) -> Optional[Payment]:
+        """The card hold (status 'authorized') for a booking, if there is one."""
+        stmt = (
+            select(Payment)
+            .where(
+                Payment.target_type == target_type,
+                Payment.target_id == target_id,
+                Payment.status == "authorized",
+            )
+            .order_by(Payment.created_at.desc())
+            .limit(1)
+        )
+        if lock:
+            stmt = stmt.with_for_update()
+        return self.db.execute(stmt).scalars().first()
+
+    def list_held(self) -> List[Payment]:
+        """Every card hold that is still waiting for the vendor/team."""
+        return list(
+            self.db.execute(select(Payment).where(Payment.status == "authorized").order_by(Payment.created_at)).scalars()
+        )
 
     def add_event(self, **fields) -> PaymentEvent:
         event = PaymentEvent(**fields)
