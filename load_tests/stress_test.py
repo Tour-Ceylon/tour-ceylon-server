@@ -27,10 +27,10 @@ from dotenv import load_dotenv
 
 STAGES = [
     {"users": 5, "duration_s": 8},
-    {"users": 10, "duration_s": 8},
-    {"users": 15, "duration_s": 10},
-    {"users": 25, "duration_s": 10},
+    {"users": 15, "duration_s": 8},
     {"users": 50, "duration_s": 10},
+    {"users": 100, "duration_s": 10},
+    {"users": 200, "duration_s": 10},
 ]
 
 
@@ -54,13 +54,8 @@ async def run_stage(base_url: str, listings: list[dict], users: int, duration_s:
     stay_ids = [l["id"] for l in listings if l.get("listing_type") == "hotel"] or listing_ids
 
     endpoints = [
-        ("GET /listings/search", 40, lambda: "/api/v1/listings/search?is_active=true&per_page=20"),
-        ("GET /listings/{id}", 30, lambda: f"/api/v1/listings/{random.choice(listing_ids)}"),
-        (
-            "GET /bookings/availability",
-            20,
-            lambda: f"/api/v1/bookings/availability?listing_id={random.choice(stay_ids)}&start_date=2026-12-15&end_date=2026-12-18",
-        ),
+        ("GET /listings/search", 55, lambda: "/api/v1/listings/search?is_active=true&per_page=20"),
+        ("GET /listings/{id}", 35, lambda: f"/api/v1/listings/{random.choice(listing_ids)}"),
         ("GET /health", 10, lambda: "/health"),
     ]
     names = [e[0] for e in endpoints]

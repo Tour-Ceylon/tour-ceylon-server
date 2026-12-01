@@ -52,11 +52,13 @@ engine_kwargs: dict[str, object] = {
 if DATABASE_URL.startswith("sqlite"):
     engine_kwargs["connect_args"] = {"check_same_thread": False}
 else:
+    # Supabase Transaction Pooler (:6543) supports much higher concurrency than Session Pooler (:5432).
+    is_session_pooler = "pooler.supabase.com:5432" in DATABASE_URL
     engine_kwargs.update(
         {
             "pool_recycle": 300,
-            "pool_size": 5,
-            "max_overflow": 5,
+            "pool_size": 5 if is_session_pooler else 15,
+            "max_overflow": 5 if is_session_pooler else 20,
             "pool_timeout": 30,
         }
     )

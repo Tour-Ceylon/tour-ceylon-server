@@ -467,36 +467,36 @@ def _start_payment(
     )
 
     order_id = f"TRT-{target.reference(obj)}-{uuid.uuid4().hex[:8]}"[:64]
-    payment = repo.create(
-        target_type=target_type,
-        target_id=obj.id,
-        provider=provider.name,
-        order_id=order_id,
-        amount=amount,
-        currency=currency,
-        status=PaymentStatus.INITIATED.value,
-        payment_mode=mode.value,
-        idempotency_key=clean_key,
-    )
-
-    request = CheckoutRequest(
-        order_id=order_id,
-        amount=amount,
-        currency=currency,
-        description=target.description(obj),
-        customer=target.customer(obj),
-        internal_reference=target.reference(obj),
-        internal_payment_id=str(payment.id),
-    )
     try:
-        instructions = (
-            provider.create_authorization(request) if mode == PaymentMode.HOLD else provider.create_checkout(request)
+        payment = repo.create(
+            target_type=target_type,
+            target_id=obj.id,
+            provider=provider.name,
+            order_id=order_id,
+            amount=amount,
+            currency=currency,
+            status=PaymentStatus.INITIATED.value,
+            payment_mode=mode.value,
+            idempotency_key=clean_key,
         )
-    except PaymentProviderError as exc:
-        db.rollback()
-        raise PaymentError(400, str(exc))
 
-    try:
+        request = CheckoutRequest(
+            order_id=order_id,
+            amount=amount,
+            currency=currency,
+            description=target.description(obj),
+            customer=target.customer(obj),
+            internal_reference=target.reference(obj),
+            internal_payment_id=str(payment.id),
+        )
+        try:
+            instructions = (
+                provider.create_authorization(request) if mode == PaymentMode.HOLD else provider.create_checkout(request)
+            )
+        except PaymentProviderError as exc:
+            db.rollback()
+            raise PaymentError(400, str(exc))
+
         db.commit()
     except IntegrityError:
         db.rollback()
