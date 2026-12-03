@@ -40,9 +40,6 @@ def send_inquiry_notification_email(inquiry: BookingInquiryDetailed):
             logger.info(f"Business notification email sent for {inquiry.reference}")
         else:
             logger.error(f"Failed to send business notification email for {inquiry.reference}")
-    except HTTPException:
-        db.rollback()
-        raise
     except Exception as e:
         logger.error(f"Error sending business notification email: {str(e)}")
 
@@ -55,11 +52,49 @@ def send_customer_confirmation_email(inquiry: BookingInquiryDetailed):
             logger.info(f"Customer confirmation email sent for {inquiry.reference}")
         else:
             logger.error(f"Failed to send customer confirmation email for {inquiry.reference}")
-    except HTTPException:
-        db.rollback()
-        raise
     except Exception as e:
         logger.error(f"Error sending customer confirmation email: {str(e)}")
+
+
+def send_vendor_notification_emails(inquiry: BookingInquiryDetailed):
+    """Background task to send a full branded booking alert to each distinct vendor in this inquiry."""
+    from app.config.settings import settings
+
+    try:
+        admin_email = (settings.INQUIRY_EMAIL or "").strip().lower()
+        items_by_vendor: dict[str, dict] = {}
+
+        for item in inquiry.cart_items or []:
+            v_email = (getattr(item, "vendor_email", None) or "").strip()
+            if not v_email or v_email.lower() == admin_email:
+                continue
+            key = v_email.lower()
+            if key not in items_by_vendor:
+                items_by_vendor[key] = {
+                    "email": v_email,
+                    "name": getattr(item, "vendor_name", None),
+                    "items": [],
+                }
+            items_by_vendor[key]["items"].append(item)
+
+        if not items_by_vendor:
+            top_email = (getattr(inquiry, "vendor_email", None) or "").strip()
+            if top_email and top_email.lower() != admin_email:
+                items_by_vendor[top_email.lower()] = {
+                    "email": top_email,
+                    "name": getattr(inquiry, "vendor_name", None),
+                    "items": list(inquiry.cart_items or []),
+                }
+
+        for vendor_info in items_by_vendor.values():
+            email_provider.send_vendor_booking_inquiry_notification(
+                inquiry,
+                vendor_email=vendor_info["email"],
+                vendor_name=vendor_info["name"],
+                vendor_items=vendor_info["items"],
+            )
+    except Exception as e:
+        logger.error(f"Error sending vendor notification email for {inquiry.reference}: {str(e)}")
 
 
 @router.post("/", response_model=BookingInquiryResponse, status_code=status.HTTP_201_CREATED)
@@ -112,9 +147,10 @@ async def create_booking_inquiry(
         # Get detailed inquiry for email notifications
         detailed_inquiry = service.get_inquiry_by_id(inquiry_response.id)
         if detailed_inquiry:
-            # Add background tasks to send both emails
+            # Add background tasks to send business team, customer, and vendor emails
             background_tasks.add_task(send_inquiry_notification_email, detailed_inquiry)  # Business team
             background_tasks.add_task(send_customer_confirmation_email, detailed_inquiry)  # Customer
+            background_tasks.add_task(send_vendor_notification_emails, detailed_inquiry)  # Listing vendor(s)
 
         # Dispatch transport-specific emails for any auto-provisioned transport bookings
         for provisioned in getattr(service, "last_provisioned_transports", []):

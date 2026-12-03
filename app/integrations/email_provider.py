@@ -261,6 +261,215 @@ Travel Ready Tours System
             logger.error("Failed to send booking inquiry notification for %s: %s", inquiry.reference, str(e))
             return False
 
+    def send_vendor_booking_inquiry_notification(
+        self,
+        inquiry: 'BookingInquiryDetailed',
+        vendor_email: str,
+        vendor_name: Optional[str] = None,
+        vendor_items: Optional[list] = None,
+    ) -> bool:
+        """Send a full branded HTML + plain-text new booking alert directly to the listing's vendor."""
+        if not self.smtp_configured:
+            logger.warning("SMTP not configured - cannot send vendor booking notification for %s", inquiry.reference)
+            return False
+
+        try:
+            to_email = (vendor_email or "").strip()
+            if not to_email:
+                return False
+
+            portal_url = str(settings.ADMIN_APP_URL).rstrip("/")
+            partner_greeting = vendor_name.strip() if vendor_name and vendor_name.strip() else "Partner"
+            items = vendor_items if vendor_items is not None else list(inquiry.cart_items or [])
+
+            pm_raw = getattr(inquiry.payment_method, "value", inquiry.payment_method) or "online"
+            pm_key = str(pm_raw).lower()
+            payment_method_label = {
+                "online": "Card Payment (48h Free Hold)",
+                "pay_at_property": "Pay at Property",
+                "bank_transfer": "Bank Transfer",
+            }.get(pm_key, pm_raw)
+
+            pay_status_raw = getattr(inquiry, "payment_status", None)
+            payment_status_label = {
+                "authorized": "Card Hold Placed (charges upon your confirmation)",
+                "succeeded": "Paid",
+                "pending": "Pending",
+                "initiated": "Awaiting Card Authorisation",
+                "not_required": "Pay at Property",
+            }.get(str(pay_status_raw or "").lower(), str(pay_status_raw or ("Pay at Property" if pm_key == "pay_at_property" else "Pending Card Hold")))
+
+            currency = getattr(inquiry.currency, "value", inquiry.currency) or "USD"
+            subtotal_val = float(inquiry.subtotal or 0)
+            total_val = float(inquiry.total or 0)
+            taxes_val = max(0.0, round(total_val - subtotal_val, 2))
+            created_str = (
+                inquiry.created_at.strftime('%B %d, %Y %I:%M %p')
+                if hasattr(inquiry.created_at, 'strftime')
+                else str(inquiry.created_at or "")
+            )
+
+            cart_summary_plain = ""
+            cart_rows = []
+            for item in items:
+                if getattr(item, 'travel_date_end', None):
+                    t_start = item.travel_date.strftime('%Y-%m-%d') if hasattr(item.travel_date, 'strftime') else str(item.travel_date)[:10]
+                    t_end = item.travel_date_end.strftime('%Y-%m-%d') if hasattr(item.travel_date_end, 'strftime') else str(item.travel_date_end)[:10]
+                    tdate_display = f"{t_start} to {t_end}"
+                elif getattr(item, 'travel_date_raw', None) and " to " in str(item.travel_date_raw):
+                    tdate_display = str(item.travel_date_raw)
+                elif hasattr(item.travel_date, 'strftime'):
+                    tdate_display = item.travel_date.strftime('%Y-%m-%d %H:%M')
+                else:
+                    tdate_display = str(getattr(item, 'travel_date', '') or 'TBD')
+
+                rooms_list = getattr(item, 'selected_rooms', None) or []
+                rooms_desc = ""
+                if rooms_list:
+                    parts = []
+                    for r in rooms_list:
+                        r_name = r.get("roomName") or r.get("room_name") or "Room" if isinstance(r, dict) else getattr(r, "room_name", "Room")
+                        r_qty = r.get("qty", 1) if isinstance(r, dict) else getattr(r, "qty", 1)
+                        parts.append(f"{r_qty}x {r_name}")
+                    rooms_desc = " | Rooms: " + ", ".join(parts)
+
+                item_currency = getattr(item, 'base_currency', None) or currency
+                item_price = float(getattr(item, 'price', 0) or 0)
+                item_count = int(getattr(item, 'travel_count', 1) or 1)
+                line_total_str = f"{item_price * item_count:.2f} {item_currency}"
+
+                cart_summary_plain += (
+                    f"\n• {item.title}\n"
+                    f"  Dates:     {tdate_display}\n"
+                    f"  Quantity:  {item_count}{rooms_desc}\n"
+                    f"  Unit Price: {item_price:.2f} {item_currency} | Line Total: {line_total_str}\n"
+                )
+                cart_rows.append((
+                    item.title,
+                    f"Dates: {tdate_display} | Qty: {item_count}{rooms_desc} | {line_total_str}",
+                ))
+
+            action_note_plain = (
+                "The guest's card is placed on a 48-hour hold and will be charged automatically when you click 'Accept & Confirm' in your Vendor Portal."
+                if pm_key == "online"
+                else "The guest selected Pay at Property. Please verify availability and click 'Accept & Confirm' in your Vendor Portal."
+            )
+
+            plain_body = f"""Dear {partner_greeting},
+
+You have received a new booking request on Travel Ready Tours. Please review availability and confirm within 48 hours.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+BOOKING REFERENCE: {inquiry.reference}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+ACTION REQUIRED (48-HOUR SLA):
+  {action_note_plain}
+
+BOOKING SUMMARY:
+  Reference:         {inquiry.reference}
+  Status:            {str(getattr(inquiry.status, 'value', inquiry.status)).upper()}
+  Submitted On:      {created_str}
+  Payment Method:    {payment_method_label}
+  Payment Status:    {payment_status_label}
+  Travelers:         {inquiry.number_of_travelers}
+  Special Requests:  {inquiry.special_requests or 'None'}
+
+GUEST INFORMATION:
+  Name:              {inquiry.first_name} {inquiry.last_name}
+  Email:             {inquiry.email}
+  Phone:             {inquiry.phone}
+  Nationality:       {inquiry.nationality or 'Not provided'}
+  Emergency Contact: {inquiry.emergency_contact or 'Not provided'}
+
+REQUESTED ITEMS:{cart_summary_plain}
+
+PRICING SUMMARY:
+  Subtotal:          {subtotal_val:.2f} {currency}
+  Taxes & Fees:      {taxes_val:.2f} {currency}
+  Total Amount:      {total_val:.2f} {currency}
+
+Review & Confirm in Vendor Portal: {portal_url}/bookings
+
+Warm regards,
+Travel Ready Tours Partner Desk
+"""
+
+            summary_rows = [
+                ("Booking Reference", inquiry.reference),
+                ("Status", str(getattr(inquiry.status, "value", inquiry.status)).replace("_", " ").title()),
+                ("Submitted On", created_str),
+                ("Payment Method", payment_method_label),
+                ("Payment Status", payment_status_label),
+                ("Number of Travelers", str(inquiry.number_of_travelers)),
+                ("Special Requests", inquiry.special_requests or "None specified"),
+            ]
+
+            guest_rows = [
+                ("Guest Name", f"{inquiry.first_name} {inquiry.last_name}".strip()),
+                ("Email", inquiry.email),
+                ("Phone", inquiry.phone or "Not provided"),
+                ("Nationality", inquiry.nationality or "Not provided"),
+                ("Emergency Contact", inquiry.emergency_contact or "Not provided"),
+            ]
+
+            pricing_rows = [
+                ("Subtotal", f"{subtotal_val:.2f} {currency}"),
+                ("Taxes & Fees", f"{taxes_val:.2f} {currency}"),
+                ("Total Booking Amount", f"{total_val:.2f} {currency}"),
+            ]
+
+            content_html = f"""
+              <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear <strong>{_escape_html(partner_greeting)}</strong>,</p>
+              <p style="margin:0 0 20px;font-size:15px;line-height:1.8;">You have received a new booking request on <strong>Travel Ready Tours</strong>. Please review the details below and confirm availability within <strong>48 hours</strong>.</p>
+
+              <div style="margin:20px 0 24px;padding:16px 20px;background:#faf6ee;border-left:4px solid #c9a961;font-size:14px;line-height:1.7;color:#0a1628;">
+                <strong>Action Required:</strong> {action_note_plain}
+              </div>
+
+              <h2 style="margin:28px 0 12px;font-family:Georgia,serif;font-size:22px;font-weight:500;color:#0a1628;">Booking Summary</h2>
+              {_render_table(summary_rows)}
+
+              <h2 style="margin:28px 0 12px;font-family:Georgia,serif;font-size:22px;font-weight:500;color:#0a1628;">Guest Information</h2>
+              {_render_table(guest_rows)}
+
+              <h2 style="margin:28px 0 12px;font-family:Georgia,serif;font-size:22px;font-weight:500;color:#0a1628;">Requested Items</h2>
+              {_render_table(cart_rows, width_pct="42%")}
+
+              <h2 style="margin:28px 0 12px;font-family:Georgia,serif;font-size:22px;font-weight:500;color:#0a1628;">Pricing Summary</h2>
+              {_render_table(pricing_rows)}
+
+              <div style="margin:36px 0 16px;text-align:center;">
+                <a href="{portal_url}/bookings" style="display:inline-block;background:#0a1628;border:1px solid #c9a961;color:#ffffff;text-decoration:none;padding:14px 36px;font-family:Arial,sans-serif;font-size:13px;font-weight:600;letter-spacing:0.15em;text-transform:uppercase;">Review &amp; Confirm Booking &rarr;</a>
+              </div>
+
+              <p style="margin:28px 0 0;font-size:13px;line-height:1.7;color:#6b6257;border-top:1px solid #e5dccb;padding-top:16px;">
+                Travel Ready Tours Partner Operations<br />
+                <a href="{portal_url}" style="color:#0a1628;font-weight:600;text-decoration:none;">Open Vendor Portal</a>
+              </p>
+            """
+
+            html_body = _build_email_shell(
+                overline="Travel Ready Tours • Partner Booking Alert",
+                title=f"New Booking Request - {inquiry.reference}",
+                content_html=content_html,
+            )
+
+            msg = MIMEMultipart("alternative")
+            msg['From'] = self.email_from
+            msg['To'] = to_email
+            msg['Subject'] = f"Action Required: New Booking Request - {inquiry.reference}"
+            msg.attach(MIMEText(plain_body, 'plain'))
+            msg.attach(MIMEText(html_body, 'html'))
+
+            self._send_message_smtp(msg)
+            logger.info("Branded vendor booking alert sent to %s for %s", to_email, inquiry.reference)
+            return True
+
+        except Exception as e:
+            logger.error("Failed to send vendor booking notification to %s for %s: %s", vendor_email, inquiry.reference, str(e))
+            return False
+
     def send_booking_inquiry_customer_confirmation(self, inquiry: 'BookingInquiryDetailed') -> bool:
         """Send booking inquiry confirmation email to customer"""
         if not self.smtp_configured:
