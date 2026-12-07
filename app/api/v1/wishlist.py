@@ -17,7 +17,7 @@ router = APIRouter()
 
 
 @router.post("/toggle", response_model=WishlistToggleResponse)
-async def toggle(
+def toggle(
     payload: WishlistToggleRequest,
     auth_context: AuthContext = Depends(get_auth_context),
 ):
@@ -31,7 +31,7 @@ async def toggle(
 
 
 @router.get("", response_model=FullWishlistResponse)
-async def get(
+def get(
     auth_context: AuthContext = Depends(get_auth_context),
 ):
     return get_full_wishlist(
@@ -41,7 +41,7 @@ async def get(
 
 
 @router.get("/status", response_model=WishlistStatusResponse)
-async def get_status(
+def get_status(
     item_id: UUID = Query(...),
     item_type: WishlistItemType = Query(...),
     auth_context: AuthContext = Depends(get_auth_context),

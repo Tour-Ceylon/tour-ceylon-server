@@ -29,7 +29,13 @@ logging.basicConfig(
 
 request_logger = logging.getLogger("app.request")
 
-app = FastAPI(title="Travel Ready Tours")
+_is_prod = str(settings.ENV).lower() == "production"
+app = FastAPI(
+    title="Travel Ready Tours",
+    docs_url=None if _is_prod else "/docs",
+    redoc_url=None if _is_prod else "/redoc",
+    openapi_url=None if _is_prod else "/openapi.json",
+)
 app.add_exception_handler(AdminAPIError, admin_api_error_handler)
 
 
@@ -65,16 +71,20 @@ async def global_exception_handler(request: Request, exc: Exception):
         str(exc),
         exc_info=True,
     )
-    origin = request.headers.get("origin", "*")
-    return JSONResponse(
-        status_code=500,
-        content={"detail": f"Internal Server Error: {str(exc)}"},
-        headers={
-            "Access-Control-Allow-Origin": origin if origin else "*",
+    origin = request.headers.get("origin", "")
+    headers: dict[str, str] = {}
+    if origin and origin in allowed_origins:
+        headers = {
+            "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Credentials": "true",
             "Access-Control-Allow-Methods": "*",
             "Access-Control-Allow-Headers": "*",
-        },
+        }
+    detail = "Internal Server Error" if _is_prod else f"Internal Server Error: {str(exc)}"
+    return JSONResponse(
+        status_code=500,
+        content={"detail": detail},
+        headers=headers,
     )
 
 
@@ -114,7 +124,7 @@ if additional_origins:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_origin_regex=r"(https://.*\.vercel\.app|http://(localhost|127\.0\.0\.1):(300\d|517\d))",
+    allow_origin_regex=None if _is_prod else r"^http://(localhost|127\.0\.0\.1):(300\d|517\d)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

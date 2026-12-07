@@ -242,7 +242,7 @@ async def verify_code(request: VerifyCodeRequest, db: Session = Depends(get_db))
 
 
 @router.get("/me", response_model=UserResponse)
-async def get_me(
+def get_me(
     current_user: User = Depends(get_current_user),
 ):
     """Get the authenticated local user resolved from Clerk auth."""
@@ -250,7 +250,7 @@ async def get_me(
 
 
 @router.get("/health")
-async def auth_health(db: Session = Depends(get_db)):
+def auth_health(db: Session = Depends(get_db)):
     """Health check for auth and database connectivity (SRV-OPS-05)"""
     from sqlalchemy import text
     try:
@@ -300,7 +300,7 @@ def _email_to_folder_slug(email: str) -> str:
 
 
 @router.post("/driver/signup", response_model=DriverResponse, status_code=status.HTTP_201_CREATED)
-async def driver_signup(
+def driver_signup(
     # ── Scalar fields (all come as Form(...) in multipart) ──────────────────
     full_name: str = Form(...),
     nic_number: str = Form(...),

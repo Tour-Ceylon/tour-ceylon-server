@@ -18,7 +18,7 @@ def get_room_repository(db: Session = Depends(get_db)) -> RoomRepository:
 
 
 @router.post("/", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=RoomResponse, status_code=status.HTTP_201_CREATED)
-async def create_room(
+def create_room(
     room_data: RoomCreate,
     room_repo: RoomRepository = Depends(get_room_repository)
 ):
@@ -34,7 +34,7 @@ async def create_room(
 
 
 @router.get("/{room_id}", response_model=RoomResponse)
-async def get_room(
+def get_room(
     room_id: UUID,
     room_repo: RoomRepository = Depends(get_room_repository)
 ):
@@ -49,7 +49,7 @@ async def get_room(
 
 
 @router.get("/listing/{listing_id}", response_model=List[RoomResponse])
-async def get_rooms_by_listing(
+def get_rooms_by_listing(
     listing_id: UUID,
     room_repo: RoomRepository = Depends(get_room_repository)
 ):
@@ -59,7 +59,7 @@ async def get_rooms_by_listing(
 
 
 @router.put("/{room_id}", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=RoomResponse)
-async def update_room(
+def update_room(
     room_id: UUID,
     room_data: RoomUpdate,
     room_repo: RoomRepository = Depends(get_room_repository)
@@ -75,7 +75,7 @@ async def update_room(
 
 
 @router.delete("/{room_id}", dependencies=[Depends(require_role([UserRole.ADMIN]))], status_code=status.HTTP_204_NO_CONTENT)
-async def delete_room(
+def delete_room(
     room_id: UUID,
     room_repo: RoomRepository = Depends(get_room_repository)
 ):

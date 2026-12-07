@@ -337,3 +337,58 @@ def save_internal_notes(
     db.commit()
     db.refresh(inq)
     return _notes_response(inq)
+
+
+@router.post("/{inquiry_id}/collect-onsite", response_model=Dict[str, Any])
+def collect_onsite_payment(
+    inquiry_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Mark a confirmed Pay-at-Property booking as Paid On Site and record -15% commission on the vendor ledger."""
+    from app.services import vendor_finance_service
+
+    inq = db.query(BookingInquiry).filter(BookingInquiry.id == inquiry_id).first()
+    if not inq:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking inquiry not found")
+    ensure_can_manage_inquiry(db, inq, current_user)
+
+    entries = vendor_finance_service.record_onsite_collection(db, inq)
+    return {
+        "id": str(inq.id),
+        "reference": inq.reference,
+        "paymentStatus": "paid",
+        "commissionEntriesRecorded": len(entries),
+        "commissionAmount": float(sum(abs(e.amount) for e in entries)),
+        "currency": str(getattr(inq.currency, "value", inq.currency) or "USD").upper(),
+    }
+
+
+@router.post("/{inquiry_id}/no-show", response_model=Dict[str, Any])
+def mark_booking_no_show(
+    inquiry_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Mark a confirmed Pay-at-Property booking as Guest No-Show (cancels booking, 0% commission owed)."""
+    inq = db.query(BookingInquiry).filter(BookingInquiry.id == inquiry_id).first()
+    if not inq:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking inquiry not found")
+    ensure_can_manage_inquiry(db, inq, current_user)
+
+    pm_val = str(getattr(inq.payment_method, "value", inq.payment_method) or "").lower()
+    if pm_val == "online":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Online paid bookings cannot be marked as unpaid no-show. Use Cancel instead.",
+        )
+
+    service = BookingInquiryService(db)
+    service.transition_status(inq, InquiryStatus.CANCELLED)
+    db.refresh(inq)
+    return {
+        "id": str(inq.id),
+        "reference": inq.reference,
+        "status": getattr(inq.status, "value", str(inq.status)).lower(),
+        "message": "Booking marked as No-Show (0% commission charged).",
+    }

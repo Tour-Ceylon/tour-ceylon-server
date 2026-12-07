@@ -285,9 +285,78 @@ class BookingInquiryTarget:
             booking.payment_status = PaymentTransactionStatus.REFUNDED
 
 
+class VendorSettlementTarget:
+    """Allows a vendor to pay owed Pay-at-Property commission to Tour Ceylon via instant PayHere checkout."""
+
+    target_type = TargetType.VENDOR_SETTLEMENT.value
+
+    def load(self, db: Session, target_id):
+        from app.models.vendor_finance import VendorCommissionSettlement
+        return db.get(VendorCommissionSettlement, target_id)
+
+    def authorize(self, settlement, user: Optional[User], reference: Optional[str], email: Optional[str]) -> bool:
+        if user is not None and settlement.vendor_id == user.id:
+            return True
+        if reference and settlement.reference.upper() == reference.strip().upper():
+            return True
+        return False
+
+    def not_payable_reason(self, settlement, db: Session) -> Optional[str]:
+        if settlement.status in ("paid", "verified"):
+            return "This commission settlement is already paid."
+        if settlement.status in ("cancelled", "rejected"):
+            return "This commission settlement is closed."
+        return None
+
+    def awaiting_confirmation(self, settlement) -> bool:
+        # Vendor settlements are always instant PayHere charges, never 48h holds.
+        return False
+
+    def is_closed(self, settlement) -> bool:
+        return settlement.status in ("cancelled", "rejected")
+
+    def service_start_at(self, settlement) -> Optional[datetime]:
+        return None
+
+    def amount_and_currency(self, settlement, db: Session):
+        return _two_dp(settlement.amount), settlement.currency.upper()
+
+    def description(self, settlement) -> str:
+        return f"Commission Settlement {settlement.reference}"[:120]
+
+    def customer(self, settlement) -> CheckoutCustomer:
+        return CheckoutCustomer(
+            first_name="Vendor",
+            last_name="Partner",
+            email="partner@tourceylon.com",
+            phone="0000000000",
+            address="N/A",
+            city="Colombo",
+            country="Sri Lanka",
+        )
+
+    def reference(self, settlement) -> str:
+        return settlement.reference
+
+    def customer_name(self, settlement) -> str:
+        return "Vendor Partner"
+
+    def customer_email(self, settlement) -> str:
+        return "partner@tourceylon.com"
+
+    def apply_status(self, db: Session, settlement, status: PaymentStatus) -> None:
+        from app.services import vendor_finance_service
+
+        if status == PaymentStatus.SUCCEEDED:
+            vendor_finance_service.mark_payhere_settlement_paid(db, settlement)
+        elif status in (PaymentStatus.FAILED, PaymentStatus.CANCELLED):
+            settlement.status = status.value
+
+
 _TARGETS = {
     TransportBookingTarget.target_type: TransportBookingTarget(),
     BookingInquiryTarget.target_type: BookingInquiryTarget(),
+    VendorSettlementTarget.target_type: VendorSettlementTarget(),
 }
 
 
@@ -689,6 +758,19 @@ def _capture_payment(db: Session, provider, payment: Payment, target, obj) -> Pa
     if result.provider_payment_id:
         payment.provider_payment_id = result.provider_payment_id
     target.apply_status(db, obj, PaymentStatus.SUCCEEDED)
+    if payment.target_type == TargetType.BOOKING_INQUIRY.value and obj is not None:
+        try:
+            from app.services import vendor_finance_service
+
+            vendor_finance_service.record_online_booking_earning(
+                db,
+                obj,
+                _two_dp(payment.amount),
+                payment.currency,
+                service_start_at=target.service_start_at(obj),
+            )
+        except Exception as ledger_exc:
+            logger.error("Could not record vendor ledger earning for %s: %s", payment.order_id, ledger_exc)
     PaymentRepository(db).add_event(
         payment_id=payment.id,
         provider=provider.name,
@@ -847,6 +929,15 @@ def refund_for_target(
     payment.refund_reason = policy_tag
     if is_full:
         target.apply_status(db, obj, PaymentStatus.CHARGEDBACK)  # marks booking payment_status refunded
+    if payment.target_type == TargetType.BOOKING_INQUIRY.value and obj is not None:
+        try:
+            from app.services import vendor_finance_service
+
+            vendor_finance_service.record_online_booking_refund(
+                db, obj, refund_amount, payment.currency
+            )
+        except Exception as ledger_exc:
+            logger.error("Could not record vendor refund reversal for %s: %s", payment.order_id, ledger_exc)
     repo.add_event(
         payment_id=payment.id,
         provider=provider.name,

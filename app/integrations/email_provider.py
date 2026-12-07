@@ -93,7 +93,7 @@ class EmailProvider:
             server.login(self.smtp_user, self.smtp_password)
             server.send_message(msg)
 
-    def send_otp_email(self, to_email: str, otp_code: str, app_name: str = "Tour Ceylon") -> bool:
+    def send_otp_email(self, to_email: str, otp_code: str, app_name: str = "Travel Ready Tours") -> bool:
         """Send OTP email to user"""
         try:
             msg = MIMEMultipart()
@@ -645,7 +645,7 @@ www.trt.lk
             body = f"""
 Dear {inquiry.first_name} {inquiry.last_name},
 
-Great news! Your booking request with Tour Ceylon has been APPROVED & CONFIRMED by the vendor!
+Great news! Your booking request with Travel Ready Tours has been APPROVED & CONFIRMED by the vendor!
 
 CONFIRMED BOOKING DETAILS:
 Reference Number: {inquiry.reference}
@@ -661,10 +661,10 @@ SPECIAL REQUESTS / NOTES: {inquiry.special_requests or 'None'}
 RESERVATION STATUS:
 Your room unit allocation is officially confirmed and locked in the property calendar under Reference #{inquiry.reference}.
 
-Thank you for booking with Tour Ceylon! We look forward to hosting you.
+Thank you for booking with Travel Ready Tours! We look forward to hosting you.
 
 Best regards,
-Tour Ceylon Team
+Travel Ready Tours Team
 Email: {self.email_from}
 """
             msg.attach(MIMEText(body, 'plain'))
@@ -699,7 +699,7 @@ Email: {self.email_from}
 
             body = f"""Dear {booking_data.get('guest_name', 'Valued Customer')},
 
-Thank you for booking with Tour Ceylon! Your reservation has been CONFIRMED.
+Thank you for booking with Travel Ready Tours! Your reservation has been CONFIRMED.
 
 BOOKING DETAILS:
 Reference Number: {ref}
@@ -719,7 +719,7 @@ Free cancellation up to 48 hours before check-in. Please present your booking re
 We look forward to hosting you!
 
 Best regards,
-Tour Ceylon Team
+Travel Ready Tours Team
 """
             msg.attach(MIMEText(body, 'plain'))
             with smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=5) as server:
@@ -751,7 +751,7 @@ Tour Ceylon Team
 
             body = f"""Dear {booking_data.get('guest_name', 'Valued Customer')},
 
-Thank you for booking with Tour Ceylon! Your payment has been RECEIVED and your reservation is FULLY CONFIRMED.
+Thank you for booking with Travel Ready Tours! Your payment has been RECEIVED and your reservation is FULLY CONFIRMED.
 
 PAYMENT & RECEIPT SUMMARY:
 Reference Number: {ref}
@@ -761,7 +761,7 @@ Total Paid: {booking_data.get('total_amount')} {booking_data.get('currency', 'US
 Transaction Reference: {booking_data.get('transaction_id', 'ONLINE-PAY-DIRECT')}
 
 RESERVATION DETAILS:
-Property / Listing: {booking_data.get('property_name', booking_data.get('listing_name', 'Tour Ceylon Listing'))}
+Property / Listing: {booking_data.get('property_name', booking_data.get('listing_name', 'Travel Ready Tours Listing'))}
 Guest Name: {booking_data.get('guest_name')}
 Email: {to_email}
 Special Requests: {booking_data.get('special_requests', 'None')}
@@ -772,7 +772,7 @@ No payment is required at the property upon arrival. Please present your booking
 We look forward to hosting you!
 
 Best regards,
-Tour Ceylon Team
+Travel Ready Tours Team
 """
             msg.attach(MIMEText(body, 'plain'))
             with smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=5) as server:
@@ -813,16 +813,16 @@ Total Amount: {booking_data.get('total_amount')} {booking_data.get('currency', '
 
 BANK TRANSFER DETAILS:
 Bank Name: Bank of Ceylon / Commercial Bank
-Account Name: Tour Ceylon Holdings Pvt Ltd
+Account Name: Travel Ready Tours Holdings Pvt Ltd
 Account Number: 1000-8899-2233
 Swift Code: BCEYLKLX
 Payment Reference / Description: MUST INCLUDE {ref}
 
 NEXT STEPS:
-Once you complete the bank transfer, please upload your receipt reference on the Tour Ceylon portal or reply to this email with your receipt.
+Once you complete the bank transfer, please upload your receipt reference on the Travel Ready Tours portal or reply to this email with your receipt.
 
 Best regards,
-Tour Ceylon Team
+Travel Ready Tours Team
 """
             msg.attach(MIMEText(body, 'plain'))
             with smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=5) as server:
@@ -850,7 +850,7 @@ Tour Ceylon Team
 
             body = f"""Dear Partner / Business Team,
 
-A new booking has been placed on Tour Ceylon:
+A new booking has been placed on Travel Ready Tours:
 
 BOOKING REF: {ref}
 Payment Method: {booking_data.get('payment_method')}
@@ -861,7 +861,7 @@ Total Amount: {booking_data.get('total_amount')} {booking_data.get('currency', '
 Please log in to your Vendor Portal to view complete details.
 
 Best regards,
-Tour Ceylon System
+Travel Ready Tours System
 """
             msg.attach(MIMEText(body, 'plain'))
 
@@ -900,7 +900,7 @@ Amount Due: {booking_data.get('total_amount')} {booking_data.get('currency', 'US
 Please log in to your Vendor Portal and review the receipt, then click 'Mark as Paid' to confirm the booking.
 
 Best regards,
-Tour Ceylon System
+Travel Ready Tours System
 """
             msg.attach(MIMEText(body, 'plain'))
 
@@ -984,7 +984,7 @@ ACTION REQUIRED:
   Admin Portal: {admin_url}/transport/requests
 
 Best regards,
-Tour Ceylon System
+Travel Ready Tours System
 """
 
             # ---- HTML version ----
@@ -1088,7 +1088,7 @@ Tour Ceylon System
             # ---- Plain text version ----
             plain_body = f"""Dear {booking.customer_name},
 
-Thank you for booking your private transfer with Tour Ceylon! Your booking has been received and is being processed.
+Thank you for booking your private transfer with Travel Ready Tours! Your booking has been received and is being processed.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 BOOKING REFERENCE: {booking.booking_reference}
@@ -1119,7 +1119,7 @@ WHAT HAPPENS NEXT:
 
 IMPORTANT INFORMATION:
 • Please be ready at the pickup location 5 minutes before the scheduled time.
-• Your driver will display a Tour Ceylon sign for easy identification.
+• Your driver will display a Travel Ready Tours sign for easy identification.
 • Free waiting time: 30 minutes at airports, 15 minutes at other locations.
 • For any route changes on the day, please coordinate directly with your driver.
 
@@ -1132,7 +1132,7 @@ If you have any questions or need to modify your booking, please contact us:
 We look forward to providing you with a comfortable journey across Sri Lanka!
 
 Best regards,
-Tour Ceylon Team
+Travel Ready Tours Team
 
 ---
 This is an automated confirmation email. Please do not reply directly to this message.
@@ -1256,7 +1256,7 @@ If you need immediate assistance, please contact us using the details above.
 
             plain_body = f"""Dear {driver_name},
 
-You have been assigned to a new transport trip with Tour Ceylon!
+You have been assigned to a new transport trip with Travel Ready Tours!
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 TRIP REFERENCE: {ref}

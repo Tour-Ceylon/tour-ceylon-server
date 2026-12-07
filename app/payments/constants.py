@@ -47,3 +47,4 @@ class VoidReason(str, Enum):
 class TargetType(str, Enum):
     TRANSPORT_BOOKING = "transport_booking"
     BOOKING_INQUIRY = "booking_inquiry"
+    VENDOR_SETTLEMENT = "vendor_settlement"

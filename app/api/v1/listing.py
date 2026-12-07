@@ -28,7 +28,7 @@ def get_listing_repository(db: Session = Depends(get_db)) -> ListingRepository:
 
 
 @router.post("/", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse, status_code=status.HTTP_201_CREATED)
-async def create_listing(
+def create_listing(
     listing_data: ListingCreate,
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
@@ -188,7 +188,7 @@ def search_listings(
 
 
 @router.put("/{listing_id}", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse)
-async def update_listing(
+def update_listing(
     listing_id: UUID,
     listing_data: ListingUpdate,
     db: Session = Depends(get_db),
@@ -228,7 +228,7 @@ async def update_listing(
 
 
 @router.delete("/{listing_id}", dependencies=[Depends(require_role([UserRole.ADMIN]))], status_code=status.HTTP_204_NO_CONTENT)
-async def delete_listing(
+def delete_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -299,7 +299,7 @@ def draft_listing(
 
 
 @router.get("/type/{listing_type}", response_model=List[ListingResponse])
-async def get_listings_by_type(
+def get_listings_by_type(
     listing_type: ListingType,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -311,7 +311,7 @@ async def get_listings_by_type(
 
 
 @router.get("/active", response_model=List[ListingResponse])
-async def get_active_listings(
+def get_active_listings(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
@@ -322,7 +322,7 @@ async def get_active_listings(
 
 
 @router.get("/inactive", response_model=List[ListingResponse])
-async def get_inactive_listings(
+def get_inactive_listings(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
@@ -333,7 +333,7 @@ async def get_inactive_listings(
 
 
 @router.get("/city/{city}", response_model=List[ListingResponse])
-async def get_listings_by_city(
+def get_listings_by_city(
     city: str,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -345,7 +345,7 @@ async def get_listings_by_city(
 
 
 @router.get("/district/{district}", response_model=List[ListingResponse])
-async def get_listings_by_district(
+def get_listings_by_district(
     district: str,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -357,7 +357,7 @@ async def get_listings_by_district(
 
 
 @router.get("/currency/{currency}", response_model=List[ListingResponse])
-async def get_listings_by_currency(
+def get_listings_by_currency(
     currency: CurrencyCode,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -369,7 +369,7 @@ async def get_listings_by_currency(
 
 
 @router.get("/location/search", response_model=List[ListingResponse])
-async def search_listings_by_location(
+def search_listings_by_location(
     latitude: float = Query(..., description="Latitude coordinate"),
     longitude: float = Query(..., description="Longitude coordinate"),
     radius_km: float = Query(10.0, ge=0.1, le=100.0, description="Search radius in kilometers"),
@@ -383,7 +383,7 @@ async def search_listings_by_location(
 
 
 @router.get("/stats/overview")
-async def get_listing_stats(
+def get_listing_stats(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
