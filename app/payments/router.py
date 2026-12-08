@@ -7,12 +7,13 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, 
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 
-from app.api.deps import _decode_and_verify_clerk_token, _resolve_local_user, bearer_scheme
+from app.api.deps import _decode_and_verify_clerk_token, _resolve_local_user, bearer_scheme, require_role
 from app.config.database import get_db
 from app.core.rate_limit import enforce_payment_link_rate_limit, enforce_payment_notify_rate_limit
 from app.integrations.email_provider import email_provider
+from app.models.enum import UserRole
 from app.models.user import User
-from app.payments import service
+from app.payments import notifications, service
 from app.payments.base import PaymentProviderError
 from app.payments.registry import get_provider
 from app.payments.repository import PaymentRepository
@@ -208,3 +209,15 @@ def get_payment_status(
         refunded_amount=payment.refunded_amount,
         refund_reason=payment.refund_reason,
     )
+
+
+@router.post("/admin/release-stale-holds")
+def sweep_stale_holds(
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_role([UserRole.ADMIN])),
+):
+    """Void any authorized card holds past their 48h SLA or whose booking was cancelled."""
+    notices = service.release_stale_holds(db)
+    for notice in notices:
+        notifications.send_release_notice(notice)
+    return {"released_count": len(notices)}

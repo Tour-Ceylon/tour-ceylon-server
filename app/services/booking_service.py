@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional, List, Tuple, Any
 from uuid import UUID, uuid4
@@ -331,7 +331,7 @@ class BookingService:
             currency=CurrencyCode.USD,
             payment_method=payload.payment_method,
             payment_status=payment_status,
-            booked_at=datetime.utcnow(),
+            booked_at=datetime.now(timezone.utc),
         )
         self.db.add(booking)
         self.db.flush()
@@ -343,7 +343,7 @@ class BookingService:
             new_status=booking_status,
             changed_by_type=ChangedByType.USER,
             changed_by_user_id=user_id,
-            changed_at=datetime.utcnow(),
+            changed_at=datetime.now(timezone.utc),
         )
         self.db.add(status_hist)
 
@@ -684,12 +684,12 @@ class BookingService:
             new_status=BookingStatus.CONFIRMED,
             changed_by_type=ChangedByType.ADMIN if changed_by_user_id else ChangedByType.SYSTEM,
             changed_by_user_id=changed_by_user_id,
-            changed_at=datetime.utcnow(),
+            changed_at=datetime.now(timezone.utc),
         )
         self.db.add(history)
 
         # Record immutable payment transaction ledger entry (SRV-PAY-01 / SRV-PAY-02)
-        ref_id = f"MANUAL-{str(changed_by_user_id)[:8] if changed_by_user_id else 'SYSTEM'}-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+        ref_id = f"MANUAL-{str(changed_by_user_id)[:8] if changed_by_user_id else 'SYSTEM'}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
         payment_tx = PaymentTransaction(
             booking_id=booking.id,
             provider=PaymentProvider.MANUAL,
@@ -697,7 +697,7 @@ class BookingService:
             currency=booking.currency,
             status=PaymentTransactionStatus.SUCCEEDED,
             external_reference=ref_id,
-            created_at=datetime.utcnow(),
+            created_at=datetime.now(timezone.utc),
         )
         self.db.add(payment_tx)
 
@@ -738,7 +738,7 @@ class BookingService:
 
     def release_expired_bank_transfer_holds(self) -> int:
         """Auto-expire bank transfer holds older than 24h and re-increment per-night calendar availability."""
-        cutoff_time = datetime.utcnow() - timedelta(hours=24)
+        cutoff_time = datetime.now(timezone.utc) - timedelta(hours=24)
         expired_bookings = (
             self.db.query(Booking)
             .filter(
@@ -763,7 +763,7 @@ class BookingService:
                 new_status=BookingStatus.EXPIRED,
                 changed_by_type=ChangedByType.SYSTEM,
                 changed_by_user_id=None,
-                changed_at=datetime.utcnow(),
+                changed_at=datetime.now(timezone.utc),
             )
             self.db.add(history)
 

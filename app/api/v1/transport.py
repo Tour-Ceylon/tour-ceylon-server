@@ -194,7 +194,11 @@ def cancel_my_transport_booking(
     return booking
 
 
-@router.get("/bookings/{booking_reference}", response_model=TransportBookingDetailResponse, response_model_exclude={"internal_notes"})
+@router.get(
+    "/bookings/{booking_reference}",
+    response_model=TransportBookingDetailResponse,
+    response_model_exclude={"internal_notes", "customer_email", "customer_phone"},
+)
 def get_booking_by_reference(
     booking_reference: str,
     service: TransportService = Depends(get_transport_service)

@@ -6,12 +6,13 @@ import os
 import logging
 import re as _re
 from typing import Dict, Any, List, Optional
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status, Depends
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, status, Depends
 from pydantic import BaseModel, EmailStr
 import httpx
 from sqlalchemy.orm import Session
 
 from app.config.database import get_db
+from app.core.rate_limit import enforce_otp_rate_limit
 from app.models.user import User
 from app.services.email_service import send_verification_otp, verify_otp_code
 from app.services.auth_service import verify_username as verify_username_service
@@ -206,11 +207,19 @@ async def verify_username(
 
 
 @router.post("/send-verification", response_model=AuthResponse)
-async def send_verification_code(request: SendVerificationRequest, db: Session = Depends(get_db)):
+async def send_verification_code(
+    request: SendVerificationRequest,
+    http_request: Request,
+    db: Session = Depends(get_db),
+):
     """Step 2: Send OTP verification code via custom service"""
+    client_ip = http_request.client.host if http_request.client else "unknown"
+    enforce_otp_rate_limit(client_ip, request.email)
     try:
         result = await send_verification_otp(db, request.email)
         return AuthResponse(**result)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Error sending verification: %s", str(e))
         raise HTTPException(
@@ -220,8 +229,14 @@ async def send_verification_code(request: SendVerificationRequest, db: Session =
 
 
 @router.post("/verify-code", response_model=AuthResponse)
-async def verify_code(request: VerifyCodeRequest, db: Session = Depends(get_db)):
+async def verify_code(
+    request: VerifyCodeRequest,
+    http_request: Request,
+    db: Session = Depends(get_db),
+):
     """Step 3: Verify the OTP code"""
+    client_ip = http_request.client.host if http_request.client else "unknown"
+    enforce_otp_rate_limit(client_ip, request.email)
     try:
         result = await verify_otp_code(db, request.email, request.code)
         if result["success"]:

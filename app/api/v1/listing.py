@@ -321,7 +321,7 @@ def get_active_listings(
     return listings
 
 
-@router.get("/inactive", response_model=List[ListingResponse])
+@router.get("/inactive", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=List[ListingResponse])
 def get_inactive_listings(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -382,7 +382,7 @@ def search_listings_by_location(
     return listings
 
 
-@router.get("/stats/overview")
+@router.get("/stats/overview", dependencies=[Depends(require_role([UserRole.ADMIN]))])
 def get_listing_stats(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)

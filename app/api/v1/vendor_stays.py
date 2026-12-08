@@ -153,6 +153,17 @@ async def upload_stay_images(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{upload.filename or 'File'} is empty")
         if len(data) > MAX_UPLOAD_IMAGE_BYTES:
             raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=f"{upload.filename or 'File'} is larger than 10 MB")
+        is_valid_magic = (
+            data.startswith(b"\xff\xd8\xff")
+            or data.startswith(b"\x89PNG\r\n\x1a\n")
+            or data.startswith((b"GIF87a", b"GIF89a"))
+            or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+        )
+        if not is_valid_magic:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail=f"{upload.filename or 'File'} content does not match a valid JPEG, PNG, WebP, or GIF image",
+            )
         try:
             result = await run_in_threadpool(upload_image, data, folder)
         except CloudinaryIntegrationError as exc:

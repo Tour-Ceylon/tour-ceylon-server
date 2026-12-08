@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 from uuid import UUID
@@ -346,7 +346,7 @@ class BookingInquiryService:
         """FLOW-4: a custom-quote request. Stored as an inquiry with an unpriced line; no cart, no payment."""
         from app.models.enum import CurrencyCode
 
-        when = data.preferred_date or datetime.utcnow()
+        when = data.preferred_date or datetime.now(timezone.utc)
         line = {
             "listing_id": data.listing_id,
             "title": data.listing_title,
@@ -816,7 +816,7 @@ class BookingInquiryService:
                             # DATA-2: the booking carries the currency the guest was quoted in, not a fixed USD.
                             currency=db_inquiry.currency or CurrencyCode.USD,
                             payment_status=PaymentTransactionStatus.PENDING,
-                            booked_at=db_inquiry.created_at or datetime.utcnow(),
+                            booked_at=db_inquiry.created_at or datetime.now(timezone.utc),
                         )
                         self.db.add(parent_booking)
                         self.db.flush()
@@ -934,7 +934,7 @@ class BookingInquiryService:
                             # DATA-2: the booking carries the currency the guest was quoted in, not a fixed USD.
                             currency=db_inquiry.currency or CurrencyCode.USD,
                             payment_status=PaymentTransactionStatus.PENDING,
-                            booked_at=db_inquiry.created_at or datetime.utcnow(),
+                            booked_at=db_inquiry.created_at or datetime.now(timezone.utc),
                         )
                         self.db.add(parent_booking)
                         self.db.flush()
@@ -1123,7 +1123,7 @@ class BookingInquiryService:
                 route_price = Decimal('0')
 
             # Generate unique transport booking reference tied to inquiry
-            timestamp   = db_inquiry.created_at.strftime('%Y%m%d') if db_inquiry.created_at else datetime.utcnow().strftime('%Y%m%d')
+            timestamp   = db_inquiry.created_at.strftime('%Y%m%d') if db_inquiry.created_at else datetime.now(timezone.utc).strftime('%Y%m%d')
             rand_suffix = ''.join(random.choices(string.ascii_uppercase + string.digits, k=4))
             transport_ref = f"TR-{timestamp}-{rand_suffix}"
 

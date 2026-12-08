@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_current_user, get_db, require_role
 from app.core.logging import logger
+from app.core.rate_limit import enforce_public_booking_rate_limit
 from app.models.bookingInquiry import BookingInquiry
 from app.models.enum import InquiryStatus, UserRole
 from app.models.transportBooking import TransportBooking
@@ -115,6 +116,8 @@ async def create_booking_inquiry(
     5. Sends confirmation email to customer
     6. Returns inquiry confirmation response
     """
+    client_ip = request.client.host if request.client else "unknown"
+    enforce_public_booking_rate_limit(client_ip)
     try:
         # SEC-4: never log the request body (it contains name, email, phone). Log counts only.
         body = await request.body()

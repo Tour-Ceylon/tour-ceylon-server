@@ -466,7 +466,7 @@ def upload_vendor_documents(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"'{upload.filename}': unsupported type '{ct}'. Allowed: JPEG, PNG, PDF.",
             )
-        file_bytes = upload.file.read()
+        file_bytes = upload.file.read(_VENDOR_MAX_DOC_BYTES + 1)
         if not file_bytes:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -476,6 +476,17 @@ def upload_vendor_documents(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"'{upload.filename}': file exceeds 10 MB limit.",
+            )
+        is_valid_doc = (
+            file_bytes.startswith(b"\xff\xd8\xff")
+            or file_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+            or file_bytes.startswith(b"%PDF-")
+            or (len(file_bytes) >= 12 and file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WEBP")
+        )
+        if not is_valid_doc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"'{upload.filename}': file content does not match a valid JPEG, PNG, WebP, or PDF.",
             )
         validated.append((file_bytes, upload.filename or "document"))
 

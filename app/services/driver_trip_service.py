@@ -41,7 +41,7 @@ class DriverTripService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Driver profile not found for the authenticated user",
             )
-        if driver.status != DriverStatus.APPROVED.value:
+        if str(driver.status or "").lower() != DriverStatus.APPROVED.value.lower():
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Driver account is currently in '{driver.status}' status and cannot perform this action",
