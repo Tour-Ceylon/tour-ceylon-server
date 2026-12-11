@@ -12,6 +12,7 @@ AdminListingCategory = Literal["stay", "tour", "safari", "experience", "transfer
 
 class ListingStatusUpdateRequest(BaseModel):
     status: ListingStatus
+    reason: str | None = None
 
 
 class CoordinateMixin(BaseModel):
@@ -280,6 +281,8 @@ class AdminListingBase(CoordinateMixin):
     description: str | None = None
     is_active: bool = Field(default=True, alias="isActive")
     status: str = "draft"
+    rejection_reason: str | None = Field(default=None, alias="rejectionReason")
+    resubmitted_at: str | None = Field(default=None, alias="resubmittedAt")
     created_at: str | None = Field(default=None, alias="createdAt")
     updated_at: str | None = Field(default=None, alias="updatedAt")
     media: list[AdminListingMedia] = Field(default_factory=list)

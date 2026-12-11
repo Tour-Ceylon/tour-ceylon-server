@@ -71,12 +71,28 @@ class BookingInquiryService:
             inquiry_data.total = totals.total
             inquiry_data.currency = totals.currency
             
-            # Create the inquiry (Pending vendor review & confirmation)
+            # Create the inquiry
             db_inquiry = self.repository.create(inquiry_data)
-            
+
+            # OTA standard (Booking.com / Agoda): Pay-at-Property Stays/Safaris/Experiences with
+            # real-time calendar inventory are confirmed immediately upon checkout (no manual wait).
+            from app.payments import pricing as payment_pricing
+
+            is_instant_pay_at_property = (
+                db_inquiry.payment_method == PaymentMethod.PAY_AT_PROPERTY
+                and payment_pricing.is_instant_confirmation_cart(self.db, db_inquiry.cart_items)
+            )
+            if is_instant_pay_at_property:
+                db_inquiry.status = InquiryStatus.CONVERTED_TO_BOOKING
+                self.db.add(db_inquiry)
+                self.db.flush()
+
             # Immediately reserve/provision room units or Safari/Experience capacity
             try:
-                self._auto_provision_stay_bookings(db_inquiry)
+                self._auto_provision_stay_bookings(db_inquiry, confirm=is_instant_pay_at_property)
+                if is_instant_pay_at_property:
+                    self.db.commit()
+                    self.db.refresh(db_inquiry)
             except HTTPException:
                 # Overbooking / sold-out race condition: cancel the inquiry and surface 409 immediately
                 try:
@@ -89,7 +105,10 @@ class BookingInquiryService:
             except Exception as auto_ex:
                 logger.error(f"Error auto-provisioning stay booking on inquiry creation: {auto_ex}")
             
-            logger.info(f"Created booking inquiry {db_inquiry.reference} (Pending Vendor Review)")
+            logger.info(
+                f"Created booking inquiry {db_inquiry.reference} "
+                f"({'Instant Confirmed - Pay at Property' if is_instant_pay_at_property else 'Pending Payment / Review'})"
+            )
 
             # Auto-provision a TransportBooking if cart contains a transfer item
             try:
@@ -343,7 +362,13 @@ class BookingInquiryService:
 
     def cancel_for_customer(self, reference: str, email: str) -> Optional[BookingInquiryPublicView]:
         """Cancel on behalf of the guest who made it. Returns None when reference and email don't match."""
-        db_inquiry = self.repository.get_by_reference(reference)
+        # Lock the inquiry row so a concurrent PayHere webhook cannot confirm while cancelling.
+        db_inquiry = (
+            self.db.query(BookingInquiry)
+            .filter(BookingInquiry.reference == reference)
+            .with_for_update()
+            .first()
+        )
         if not db_inquiry or (db_inquiry.email or "").strip().lower() != (email or "").strip().lower():
             return None
         if db_inquiry.status not in CUSTOMER_CANCELLABLE and db_inquiry.status != InquiryStatus.CANCELLED:

@@ -126,6 +126,23 @@ def _send_payment_received_task(notice) -> None:
         if notice.kind == "booking_inquiry":
             email_provider.send_inquiry_payment_received(notice)
             email_provider.send_inquiry_payment_team_alert(notice)
+            # Notify the listing vendor(s) now that the online payment is confirmed.
+            inquiry_id = getattr(notice, "inquiry_id", None)
+            if inquiry_id and getattr(notice, "instant_confirmed", False):
+                try:
+                    from app.config.database import SessionLocal
+                    from app.services.booking_inquiry_service import BookingInquiryService
+                    from app.api.v1.booking_inquiries import send_vendor_notification_emails
+
+                    vdb = SessionLocal()
+                    try:
+                        detailed = BookingInquiryService(vdb).get_inquiry_by_id(UUID(str(inquiry_id)))
+                        if detailed:
+                            send_vendor_notification_emails(detailed)
+                    finally:
+                        vdb.close()
+                except Exception:
+                    logger.exception("Vendor confirmed-booking email failed for %s", notice.booking_reference)
         else:
             email_provider.send_transport_payment_received(notice)
     except Exception:  # an email problem must never affect the webhook

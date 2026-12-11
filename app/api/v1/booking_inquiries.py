@@ -150,10 +150,24 @@ async def create_booking_inquiry(
         # Get detailed inquiry for email notifications
         detailed_inquiry = service.get_inquiry_by_id(inquiry_response.id)
         if detailed_inquiry:
-            # Add background tasks to send business team, customer, and vendor emails
-            background_tasks.add_task(send_inquiry_notification_email, detailed_inquiry)  # Business team
-            background_tasks.add_task(send_customer_confirmation_email, detailed_inquiry)  # Customer
-            background_tasks.add_task(send_vendor_notification_emails, detailed_inquiry)  # Listing vendor(s)
+            # For instant-confirmation online checkouts (Stays, Safaris, Experiences paid by card),
+            # do NOT send premature "Thank you for your inquiry / awaiting review" or vendor alert emails
+            # before PayHere confirms payment — those emails fire atomically upon payment success.
+            from app.payments import pricing as payment_pricing
+            from app.models.enum import InquiryStatus, PaymentMethod
+
+            is_instant_online_checkout = (
+                inquiry_response.payment_method == PaymentMethod.ONLINE
+                and inquiry_response.status == InquiryStatus.PENDING_CONTACT
+                and payment_pricing.is_instant_confirmation_cart(
+                    db,
+                    [item.model_dump() for item in (detailed_inquiry.cart_items or [])],
+                )
+            )
+            if not is_instant_online_checkout:
+                background_tasks.add_task(send_inquiry_notification_email, detailed_inquiry)  # Business team
+                background_tasks.add_task(send_customer_confirmation_email, detailed_inquiry)  # Customer
+                background_tasks.add_task(send_vendor_notification_emails, detailed_inquiry)  # Listing vendor(s)
 
         # Dispatch transport-specific emails for any auto-provisioned transport bookings
         for provisioned in getattr(service, "last_provisioned_transports", []):

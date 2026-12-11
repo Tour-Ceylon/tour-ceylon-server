@@ -393,7 +393,7 @@ async def update_listing_status(
     service: AdminDashboardService = Depends(get_admin_service),
     current_user: User = Depends(require_role([UserRole.ADMIN])),
 ):
-    return service.update_listing_status(category, listing_id, payload.status)
+    return service.update_listing_status(category, listing_id, payload.status, reason=payload.reason)
 
 
 @router.put(
@@ -424,6 +424,7 @@ async def update_listing(
         category,
         listing_id,
         payload.model_dump(by_alias=False, exclude_unset=True),
+        current_user=current_user,
     )
 
 

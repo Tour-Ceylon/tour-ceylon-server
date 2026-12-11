@@ -284,20 +284,22 @@ Travel Ready Tours System
 
             pm_raw = getattr(inquiry.payment_method, "value", inquiry.payment_method) or "online"
             pm_key = str(pm_raw).lower()
+            inq_status = str(getattr(inquiry.status, "value", inquiry.status) or "").lower()
+            is_confirmed = inq_status == "converted_to_booking"
             payment_method_label = {
-                "online": "Card Payment (48h Free Hold)",
-                "pay_at_property": "Pay at Property",
+                "online": "Card Payment (Paid Online — Instant Confirmation)" if is_confirmed else "Card Payment (48h Free Hold)",
+                "pay_at_property": "Pay at Property (Instant Confirmation)" if is_confirmed else "Pay at Property",
                 "bank_transfer": "Bank Transfer",
             }.get(pm_key, pm_raw)
 
             pay_status_raw = getattr(inquiry, "payment_status", None)
             payment_status_label = {
                 "authorized": "Card Hold Placed (charges upon your confirmation)",
-                "succeeded": "Paid",
+                "succeeded": "Paid Online — Booking Confirmed",
                 "pending": "Pending",
                 "initiated": "Awaiting Card Authorisation",
-                "not_required": "Pay at Property",
-            }.get(str(pay_status_raw or "").lower(), str(pay_status_raw or ("Pay at Property" if pm_key == "pay_at_property" else "Pending Card Hold")))
+                "not_required": "Pay at Property (Confirmed)" if is_confirmed else "Pay at Property",
+            }.get(str(pay_status_raw or "").lower(), str(pay_status_raw or ("Pay at Property (Confirmed)" if pm_key == "pay_at_property" and is_confirmed else "Pay at Property" if pm_key == "pay_at_property" else "Pending Card Hold")))
 
             currency = getattr(inquiry.currency, "value", inquiry.currency) or "USD"
             subtotal_val = float(inquiry.subtotal or 0)
@@ -419,12 +421,24 @@ Travel Ready Tours Partner Desk
                 ("Total Booking Amount", f"{total_val:.2f} {currency}"),
             ]
 
+            vendor_lead_html = (
+                "You have a <strong>confirmed booking</strong> on <strong>Travel Ready Tours</strong>. "
+                "The reservation has been automatically confirmed against your calendar — no manual approval is needed."
+                if is_confirmed
+                else "You have received a new booking request on <strong>Travel Ready Tours</strong>. "
+                "Please review the details below and confirm availability within <strong>48 hours</strong>."
+            )
+            vendor_callout_html = (
+                f"<strong>Booking Confirmed:</strong> This booking is already confirmed ({payment_status_label}). Please prepare for your guest's arrival."
+                if is_confirmed
+                else f"<strong>Action Required:</strong> {action_note_plain}"
+            )
             content_html = f"""
               <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear <strong>{_escape_html(partner_greeting)}</strong>,</p>
-              <p style="margin:0 0 20px;font-size:15px;line-height:1.8;">You have received a new booking request on <strong>Travel Ready Tours</strong>. Please review the details below and confirm availability within <strong>48 hours</strong>.</p>
+              <p style="margin:0 0 20px;font-size:15px;line-height:1.8;">{vendor_lead_html}</p>
 
               <div style="margin:20px 0 24px;padding:16px 20px;background:#faf6ee;border-left:4px solid #c9a961;font-size:14px;line-height:1.7;color:#0a1628;">
-                <strong>Action Required:</strong> {action_note_plain}
+                {vendor_callout_html}
               </div>
 
               <h2 style="margin:28px 0 12px;font-family:Georgia,serif;font-size:22px;font-weight:500;color:#0a1628;">Booking Summary</h2>
@@ -479,11 +493,18 @@ Travel Ready Tours Partner Desk
         try:
             to_email = inquiry.email
             customer_full_name = f"{inquiry.first_name} {inquiry.last_name}".strip() or "Valued Traveler"
+            inq_status = str(getattr(inquiry.status, "value", inquiry.status) or "").lower()
+            is_confirmed = inq_status == "converted_to_booking"
+            pm_val = str(getattr(inquiry.payment_method, "value", inquiry.payment_method) or "").lower()
             
             msg = MIMEMultipart("alternative")
             msg['From'] = self.email_from
             msg['To'] = to_email
-            msg['Subject'] = f"Thank you for your inquiry - Travel Ready Tours ({inquiry.reference})"
+            msg['Subject'] = (
+                f"Booking Confirmed - Travel Ready Tours ({inquiry.reference})"
+                if is_confirmed
+                else f"Thank you for your inquiry - Travel Ready Tours ({inquiry.reference})"
+            )
 
             cart_summary = ""
             cart_rows = []
@@ -509,16 +530,25 @@ Travel Ready Tours Partner Desk
 """
                 cart_rows.append((item.title, f"Date: {tdate_display} | Travelers: {item.travel_count} | Subtotal: {item_subtotal}"))
 
+            intro_plain = (
+                (
+                    "Your reservation is confirmed! No further approval is needed — simply present your booking reference at check-in and pay at the property."
+                    if pm_val == "pay_at_property"
+                    else "Your booking is confirmed! No further approval is needed — simply present your booking reference upon arrival."
+                )
+                if is_confirmed
+                else "We have received your inquiry for a customized Sri Lankan travel experience. Our travel team will carefully review your details and contact you soon to discuss your trip and help create a personalized itinerary that matches your interests, budget, and travel preferences."
+            )
             plain_body = f"""Dear {customer_full_name},
 
-Thank you for reaching out to Travel Ready Tours.
+Thank you for booking with Travel Ready Tours.
 
-We have received your inquiry for a customized Sri Lankan travel experience. Our travel team will carefully review your details and contact you soon to discuss your trip and help create a personalized itinerary that matches your interests, budget, and travel preferences.
+{intro_plain}
 
-Here are the details you submitted:
+Here are your booking details:
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-INQUIRY REFERENCE: {inquiry.reference}
+{'BOOKING REFERENCE' if is_confirmed else 'INQUIRY REFERENCE'}: {inquiry.reference}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 YOUR DETAILS:
@@ -563,9 +593,9 @@ www.trt.lk
 
             content_html = f"""
               <p style="margin:0 0 20px;font-size:16px;line-height:1.8;">Dear {_escape_html(customer_full_name)},</p>
-              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">Thank you for reaching out to Travel Ready Tours.</p>
-              <p style="margin:0 0 24px;font-size:15px;line-height:1.9;">We have received your inquiry for a customized Sri Lankan travel experience. Our travel team will carefully review your details and contact you soon to discuss your trip and help create a personalized itinerary that matches your interests, budget, and travel preferences.</p>
-              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">Here are the details you submitted:</p>
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">Thank you for booking with Travel Ready Tours.</p>
+              <p style="margin:0 0 24px;font-size:15px;line-height:1.9;">{_escape_html(intro_plain)}</p>
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">Here are your booking details:</p>
 
               <h2 style="margin:28px 0 12px;font-family:Georgia,serif;font-size:22px;font-weight:500;color:#0a1628;">Your Details</h2>
               {_render_table(customer_rows)}
@@ -573,7 +603,7 @@ www.trt.lk
               <h2 style="margin:28px 0 12px;font-family:Georgia,serif;font-size:22px;font-weight:500;color:#0a1628;">Travel Preferences</h2>
               {_render_table(preferences_rows)}
 
-              <h2 style="margin:28px 0 12px;font-family:Georgia,serif;font-size:22px;font-weight:500;color:#0a1628;">Requested Itinerary &amp; Items</h2>
+              <h2 style="margin:28px 0 12px;font-family:Georgia,serif;font-size:22px;font-weight:500;color:#0a1628;">{'Confirmed Items' if is_confirmed else 'Requested Itinerary &amp; Items'}</h2>
               {_render_table(cart_rows, width_pct="45%")}
 
               <h2 style="margin:28px 0 12px;font-family:Georgia,serif;font-size:22px;font-weight:500;color:#0a1628;">Pricing Summary</h2>
@@ -581,16 +611,20 @@ www.trt.lk
 
               <div style="margin:24px 0;padding:20px;border:1px solid #e5dccb;background:#fbf7ef;">
                 <p style="margin:0 0 8px;font-size:14px;font-weight:600;color:#0a1628;">What to Expect Next:</p>
-                <p style="margin:0;font-size:14px;line-height:1.8;color:#6b6257;">One of our local destination experts will contact you shortly via email or WhatsApp/phone to refine your travel plans and provide personalized recommendations.</p>
+                <p style="margin:0;font-size:14px;line-height:1.8;color:#6b6257;">{
+                  'Your reservation is confirmed. Present your booking reference upon arrival. If you need any changes, manage your booking in My Bookings or reply to this email.'
+                  if is_confirmed
+                  else 'One of our local destination experts will contact you shortly via email or WhatsApp/phone to refine your travel plans and provide personalized recommendations.'
+                }</p>
               </div>
 
-              <p style="margin:24px 0 0;font-size:15px;line-height:1.9;">Thank you for choosing Travel Ready Tours. We look forward to helping you plan a memorable Sri Lankan adventure.</p>
+              <p style="margin:24px 0 0;font-size:15px;line-height:1.9;">Thank you for choosing Travel Ready Tours. We look forward to welcoming you in Sri Lanka.</p>
               <p style="margin:24px 0 0;font-size:15px;line-height:1.9;">Warm regards,<br />Travel Ready Tours Team<br /><a href="http://www.trt.lk" style="color:#0a1628;">www.trt.lk</a></p>
             """
 
             html_body = _build_email_shell(
                 overline="Travel Ready Tours",
-                title="Thank you for your inquiry",
+                title="Booking Confirmed" if is_confirmed else "Thank you for your inquiry",
                 content_html=content_html
             )
 
@@ -1555,25 +1589,45 @@ www.trt.lk
             return False
 
         try:
+            instant = bool(getattr(notice, "instant_confirmed", False))
             msg = MIMEMultipart("alternative")
             msg['From'] = self.email_from
             msg['To'] = notice.customer_email
-            msg['Subject'] = f"Payment received - REF: {notice.booking_reference}"
+            msg['Subject'] = (
+                f"Booking Confirmed & Payment Received - REF: {notice.booking_reference}"
+                if instant
+                else f"Payment received - REF: {notice.booking_reference}"
+            )
 
             amount_str = f"{notice.amount:,.2f} {notice.currency}"
-            plain_body = (
-                f"Dear {notice.customer_name},\n\n"
-                f"We have received your payment of {amount_str} for booking request "
-                f"{notice.booking_reference}. Our team will now confirm availability and "
-                "contact you with the next steps.\n\n"
-                f"Payment reference: {notice.order_id}\n\n"
-                "Warm regards,\nTravel Ready Tours Team"
-            )
+            if instant:
+                plain_body = (
+                    f"Dear {notice.customer_name},\n\n"
+                    f"Your booking {notice.booking_reference} is confirmed and we have received your payment of {amount_str}.\n"
+                    "No further confirmation is required — simply present your booking reference upon arrival.\n\n"
+                    f"Payment reference: {notice.order_id}\n\n"
+                    "Warm regards,\nTravel Ready Tours Team"
+                )
+                lead_html = "Your booking is <strong>instantly confirmed</strong> and your payment has been received. No further confirmation is required — simply present your booking reference upon arrival."
+                email_title = "Booking confirmed"
+            else:
+                plain_body = (
+                    f"Dear {notice.customer_name},\n\n"
+                    f"We have received your payment of {amount_str} for booking request "
+                    f"{notice.booking_reference}. Our team will now confirm availability and "
+                    "contact you with the next steps.\n\n"
+                    f"Payment reference: {notice.order_id}\n\n"
+                    "Warm regards,\nTravel Ready Tours Team"
+                )
+                lead_html = "We have received your payment. Our team will now confirm availability and contact you with the next steps."
+                email_title = "Payment received"
+
             content_html = f"""
               <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">Dear {_escape_html(notice.customer_name)},</p>
-              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">We have received your payment. Our team will now confirm availability and contact you with the next steps.</p>
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">{lead_html}</p>
               {_render_table([
                   ("Booking reference", notice.booking_reference),
+                  ("Status", "Confirmed" if instant else "Payment received"),
                   ("Amount paid", amount_str),
                   ("Payment reference", notice.order_id),
               ])}
@@ -1581,7 +1635,7 @@ www.trt.lk
             """
             html_body = _build_email_shell(
                 overline="Travel Ready Tours",
-                title="Payment received",
+                title=email_title,
                 content_html=content_html,
             )
             msg.attach(MIMEText(plain_body, 'plain'))
@@ -1605,19 +1659,34 @@ www.trt.lk
             admin_url = str(settings.ADMIN_APP_URL).rstrip("/")
             amount_str = f"{notice.amount:,.2f} {notice.currency}"
 
+            instant = bool(getattr(notice, "instant_confirmed", False))
             msg = MIMEMultipart("alternative")
             msg['From'] = self.email_from
             msg['To'] = to_email
-            msg['Subject'] = f"PAID online - {notice.booking_reference} ({amount_str})"
+            msg['Subject'] = (
+                f"CONFIRMED & PAID - {notice.booking_reference} ({amount_str})"
+                if instant
+                else f"PAID online - {notice.booking_reference} ({amount_str})"
+            )
 
             plain_body = (
-                f"Booking request {notice.booking_reference} was paid online.\n\n"
-                f"Customer: {notice.customer_name} <{notice.customer_email}>\n"
-                f"Amount: {amount_str}\nPayment reference: {notice.order_id}\n\n"
-                f"Please confirm availability and contact the customer. Admin: {admin_url}"
+                f"Booking {notice.booking_reference} was paid online"
+                + (" and instantly confirmed.\n\n" if instant else ".\n\n")
+                + f"Customer: {notice.customer_name} <{notice.customer_email}>\n"
+                + f"Amount: {amount_str}\nPayment reference: {notice.order_id}\n\n"
+                + (
+                    f"The vendor has also been notified. Admin: {admin_url}"
+                    if instant
+                    else f"Please confirm availability and contact the customer. Admin: {admin_url}"
+                )
+            )
+            team_lead_html = (
+                "A booking has been <strong>paid online and instantly confirmed</strong>. The vendor has also been notified."
+                if instant
+                else "A booking request has been <strong>paid online</strong>. Please confirm availability and contact the customer."
             )
             content_html = f"""
-              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">A booking request has been <strong>paid online</strong>. Please confirm availability and contact the customer.</p>
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">{team_lead_html}</p>
               {_render_table([
                   ("Booking reference", notice.booking_reference),
                   ("Customer", f"{notice.customer_name} ({notice.customer_email})"),

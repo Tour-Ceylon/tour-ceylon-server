@@ -107,6 +107,72 @@ def contains_stay(db: Session, cart_items: Any) -> bool:
     return any(is_stay_line(db, item) for item in (cart_items or []))
 
 
+INSTANT_CONFIRMATION_TYPES = frozenset({"hotel", "safari", "activity"})
+
+
+def is_instant_confirmation_cart(db: Session, cart_items: Any) -> bool:
+    """OTA standard (Booking.com / Agoda / GetYourGuide):
+    Stays, Safaris, and Experiences with real-time calendar inventory confirm
+    instantly upon payment (or immediately for Pay-at-Property Stays).
+    Tour Packages (custom itineraries) and Transfers remain manual / on-request.
+    """
+    items = [item for item in (cart_items or []) if isinstance(item, dict)]
+    if not items:
+        return False
+    for item in items:
+        raw_id = _get(item, "listing_id", "listingId")
+        listing = None
+        if raw_id:
+            try:
+                lid = UUID(str(raw_id))
+                listing = db.get(Listing, lid)
+                if listing is None:
+                    stay = db.query(StayProperty).filter(StayProperty.id == lid).first()
+                    if stay and stay.listing_id:
+                        listing = db.get(Listing, stay.listing_id)
+            except (ValueError, TypeError):
+                listing = None
+
+        if listing is None:
+            # Stay lines carrying selectedRooms without a listing row still count as stays.
+            if item.get("selected_rooms") or item.get("selectedRooms"):
+                continue
+            return False
+
+        ltype = str(getattr(listing.listing_type, "value", listing.listing_type) or "").lower()
+        if ltype not in INSTANT_CONFIRMATION_TYPES:
+            return False
+
+        # Respect explicit instant_confirmation = False if set in listing policies/extra_details.
+        if ltype == "hotel":
+            try:
+                with db.begin_nested():
+                    stay = db.query(StayProperty).filter(StayProperty.listing_id == listing.id).first()
+                if stay and isinstance(stay.policies, dict) and stay.policies.get("instantConfirmation") is False:
+                    return False
+            except Exception:
+                pass
+        elif ltype == "safari":
+            try:
+                with db.begin_nested():
+                    detail = getattr(listing, "safari_detail", None)
+                extra = getattr(detail, "extra_details", None) if detail else None
+                if isinstance(extra, dict) and extra.get("instantConfirmation") is False:
+                    return False
+            except Exception:
+                pass
+        elif ltype == "activity":
+            try:
+                with db.begin_nested():
+                    detail = getattr(listing, "activity_detail", None)
+                extra = getattr(detail, "extra_details", None) if detail else None
+                if isinstance(extra, dict) and extra.get("instantConfirmation") is False:
+                    return False
+            except Exception:
+                pass
+    return True
+
+
 def _price_stay(db: Session, listing: Listing, item: dict, currency: str, nights: int) -> Decimal:
     stay = db.query(StayProperty).filter(StayProperty.listing_id == listing.id).first()
     variants_by_id = {
