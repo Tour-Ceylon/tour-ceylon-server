@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List
 from uuid import UUID
 
@@ -111,7 +111,7 @@ class NotificationRepository:
         
         if notification:
             notification.is_read = True
-            notification.read_at = datetime.utcnow()
+            notification.read_at = datetime.now(timezone.utc)
             self.db.commit()
             self.db.refresh(notification)
         
@@ -132,7 +132,7 @@ class NotificationRepository:
             )
             .update({
                 "is_read": True,
-                "read_at": datetime.utcnow()
+                "read_at": datetime.now(timezone.utc)
             })
         )
         

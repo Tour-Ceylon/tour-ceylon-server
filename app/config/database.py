@@ -54,11 +54,13 @@ if DATABASE_URL.startswith("sqlite"):
 else:
     # Supabase Transaction Pooler (:6543) supports much higher concurrency than Session Pooler (:5432).
     is_session_pooler = "pooler.supabase.com:5432" in DATABASE_URL
+    default_pool_size = 5 if is_session_pooler else 15
+    default_max_overflow = 5 if is_session_pooler else 20
     engine_kwargs.update(
         {
             "pool_recycle": 300,
-            "pool_size": 5 if is_session_pooler else 15,
-            "max_overflow": 5 if is_session_pooler else 20,
+            "pool_size": int(os.getenv("DB_POOL_SIZE", str(default_pool_size))),
+            "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", str(default_max_overflow))),
             "pool_timeout": 30,
         }
     )

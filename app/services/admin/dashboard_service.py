@@ -195,6 +195,23 @@ class AdminDashboardService:
 
     def create_listing(self, category: str, payload: dict, current_user=None) -> dict:
         category = self._validate_category(category)
+        if current_user and getattr(current_user.role, 'value', current_user.role) == UserRole.VENDOR.value:
+            if category == "tour":
+                raise AdminAPIError(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    message="Tour packages are managed by the Travel Ready Tours admin team only.",
+                )
+            if getattr(current_user, "vendor_status", None) != "approved":
+                raise AdminAPIError(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    message="Your vendor account must be approved before creating listings.",
+                )
+            approved = [str(c).strip().lower() for c in (getattr(current_user, "approved_categories", None) or [])]
+            if approved and category not in approved:
+                raise AdminAPIError(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    message=f"Your vendor account is not approved for '{category}' listings.",
+                )
         model_data = self._listing_model_data(category, payload)
         if current_user and getattr(current_user.role, 'value', current_user.role) == UserRole.VENDOR.value:
             model_data['vendor_id'] = current_user.id
@@ -703,6 +720,7 @@ class AdminDashboardService:
             "accessibility_info": detail.accessibility_info,
             "best_season": detail.best_season,
             "wildlife_highlights": detail.wildlife_highlights or [],
+            "extra_details": detail.extra_details or {},
         }
 
     def _build_transfer_detail(self, listing: Listing) -> dict | None:
@@ -756,6 +774,7 @@ class AdminDashboardService:
             "accessibility_info": detail.accessibility_info,
             "highlights": detail.highlights or [],
             "availability_notes": detail.availability_notes,
+            "extra_details": detail.extra_details or {},
         }
 
     def _not_found(self, message: str) -> AdminAPIError:

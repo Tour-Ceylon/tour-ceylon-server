@@ -109,8 +109,11 @@ def contains_stay(db: Session, cart_items: Any) -> bool:
 
 def _price_stay(db: Session, listing: Listing, item: dict, currency: str, nights: int) -> Decimal:
     stay = db.query(StayProperty).filter(StayProperty.listing_id == listing.id).first()
-    if stay is None:
-        raise PaymentError(409, UNVERIFIABLE)
+    variants_by_id = {
+        v.id: v
+        for v in (listing.variants or [])
+        if getattr(v, "is_active", True) is not False
+    }
 
     per_night = Decimal(0)
     for room in item.get("selected_rooms") or item.get("selectedRooms") or []:
@@ -121,18 +124,36 @@ def _price_stay(db: Session, listing: Listing, item: dict, currency: str, nights
         except (ValueError, TypeError):
             raise PaymentError(409, UNVERIFIABLE)
         qty = int(_dec(room.get("qty") or 1))
-        room_type = db.get(StayRoomType, room_id)
-        if (
-            qty < 1
-            or room_type is None
-            or room_type.property_id != stay.id
-            or not room_type.base_price
-            or _enum_value(room_type.currency) != currency
-        ):
+        if qty < 1:
             raise PaymentError(409, UNVERIFIABLE)
-        if not _close(_dec(room.get("price")), _dec(room_type.base_price)):
+
+        db_price: Optional[Decimal] = None
+        db_currency: str = ""
+
+        # 1. Check StayRoomType directly
+        room_type = db.get(StayRoomType, room_id) if stay is not None else None
+        if (
+            room_type is not None
+            and stay is not None
+            and room_type.property_id == stay.id
+            and room_type.base_price
+        ):
+            db_price = _dec(room_type.base_price)
+            db_currency = _enum_value(room_type.currency)
+
+        # 2. Fall back to ListingVariant (client sends variant.id when stay has synced variants)
+        if db_price is None and room_id in variants_by_id:
+            variant = variants_by_id[room_id]
+            pricing = variant.pricing or {}
+            if pricing.get("amount"):
+                db_price = _dec(pricing.get("amount"))
+                db_currency = _enum_value(pricing.get("currency") or listing.base_currency)
+
+        if db_price is None or db_price <= 0 or db_currency != currency:
+            raise PaymentError(409, UNVERIFIABLE)
+        if not _close(_dec(room.get("price")), db_price):
             raise PaymentError(409, PRICE_CHANGED)
-        per_night += _dec(room_type.base_price) * qty
+        per_night += db_price * qty
 
     if per_night <= 0:
         raise PaymentError(409, UNVERIFIABLE)

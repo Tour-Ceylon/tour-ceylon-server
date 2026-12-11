@@ -1,5 +1,5 @@
 from datetime import time
-from sqlalchemy import ARRAY, Boolean, Column, ForeignKey, Integer, String, Text, Time, UUID
+from sqlalchemy import ARRAY, Boolean, Column, ForeignKey, Integer, JSON, String, Text, Time, UUID
 from sqlalchemy.orm import relationship
 
 from app.models.base import Base, TimestampMixin, UUIDMixin
@@ -29,6 +29,7 @@ class ActivityDetail(Base, UUIDMixin, TimestampMixin):
     accessibility_info = Column(Text, nullable=True)
     highlights = Column(ARRAY(String), nullable=True)
     availability_notes = Column(Text, nullable=True)
+    extra_details = Column(JSON, nullable=True)
 
     # Relationships
     listing = relationship("Listing", back_populates="activity_detail")

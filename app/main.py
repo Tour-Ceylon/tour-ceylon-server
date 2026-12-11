@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import time
+import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,7 +30,17 @@ logging.basicConfig(
 
 request_logger = logging.getLogger("app.request")
 
-app = FastAPI(title="Travel Ready Tours")
+_is_prod = str(settings.ENV).lower() == "production"
+if _is_prod and settings.SECRET_KEY == "CHANGE_ME_IN_PRODUCTION":
+    raise RuntimeError(
+        "Refusing to start in production with default SECRET_KEY. Set a strong SECRET_KEY in .env."
+    )
+app = FastAPI(
+    title="Travel Ready Tours",
+    docs_url=None if _is_prod else "/docs",
+    redoc_url=None if _is_prod else "/redoc",
+    openapi_url=None if _is_prod else "/openapi.json",
+)
 app.add_exception_handler(AdminAPIError, admin_api_error_handler)
 
 
@@ -56,6 +67,22 @@ def health_check():
 
 
 
+@app.get("/ready")
+def readiness_check():
+    """Readiness probe for load balancers / Docker (returns 503 if DB unreachable)."""
+    from sqlalchemy import text
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"status": "ready", "database": "connected"}
+    except Exception as e:
+        logging.error("Readiness check failed: %s", e)
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "database": "disconnected"},
+        )
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logging.error(
@@ -65,16 +92,20 @@ async def global_exception_handler(request: Request, exc: Exception):
         str(exc),
         exc_info=True,
     )
-    origin = request.headers.get("origin", "*")
-    return JSONResponse(
-        status_code=500,
-        content={"detail": f"Internal Server Error: {str(exc)}"},
-        headers={
-            "Access-Control-Allow-Origin": origin if origin else "*",
+    origin = request.headers.get("origin", "")
+    headers: dict[str, str] = {}
+    if origin and origin in allowed_origins:
+        headers = {
+            "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Credentials": "true",
             "Access-Control-Allow-Methods": "*",
             "Access-Control-Allow-Headers": "*",
-        },
+        }
+    detail = "Internal Server Error" if _is_prod else f"Internal Server Error: {str(exc)}"
+    return JSONResponse(
+        status_code=500,
+        content={"detail": detail},
+        headers=headers,
     )
 
 
@@ -114,7 +145,7 @@ if additional_origins:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_origin_regex=r"(https://.*\.vercel\.app|http://(localhost|127\.0\.0\.1):(300\d|517\d))",
+    allow_origin_regex=None if _is_prod else r"^http://(localhost|127\.0\.0\.1):(300\d|517\d)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -123,14 +154,17 @@ app.add_middleware(
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
-# Request timing middleware (added after CORS so it wraps it and measures total time)
+# Request timing + correlation ID middleware
 @app.middleware("http")
 async def log_request_time(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
     start = time.perf_counter()
     response = await call_next(request)
     ms = (time.perf_counter() - start) * 1000
+    response.headers["X-Request-ID"] = request_id
     request_logger.info(
-        "%s %s %d %.2f ms",
+        "[%s] %s %s %d %.2f ms",
+        request_id,
         request.method,
         request.url.path,
         response.status_code,
@@ -140,3 +174,49 @@ async def log_request_time(request: Request, call_next):
 
 
 app.include_router(api_router, prefix="/api/v1")
+
+
+def _run_hold_sweep_once() -> None:
+    from app.config.database import SessionLocal
+    from app.payments import notifications as payment_notifications
+    from app.payments import service as payment_service
+
+    db = SessionLocal()
+    try:
+        notices = payment_service.release_stale_holds(db)
+        for notice in notices:
+            payment_notifications.send_release_notice(notice)
+        if notices:
+            logging.info("Released %d stale payment hold(s)", len(notices))
+    except Exception as exc:
+        logging.warning("Stale hold sweep failed: %s", exc)
+
+    try:
+        from app.services.booking_inquiry_service import BookingInquiryService
+
+        abandoned_ttl = max(5, int(os.getenv("ABANDONED_CHECKOUT_TTL_MINUTES", "30")))
+        expired_count = BookingInquiryService(db).release_abandoned_online_inquiries(ttl_minutes=abandoned_ttl)
+        if expired_count:
+            logging.info("Released %d abandoned unpaid online inquiry hold(s)", expired_count)
+    except Exception as exc:
+        logging.warning("Abandoned checkout sweep failed: %s", exc)
+    finally:
+        db.close()
+
+
+@app.on_event("startup")
+async def _start_hold_expiry_sweeper():
+    if os.getenv("ENABLE_HOLD_SWEEP", "true").lower() == "false":
+        return
+    import asyncio
+    from fastapi.concurrency import run_in_threadpool
+
+    interval_seconds = max(60, int(os.getenv("HOLD_SWEEP_INTERVAL_SECONDS", "900")))
+
+    async def _loop():
+        await asyncio.sleep(60)  # Let app warm up first
+        while True:
+            await run_in_threadpool(_run_hold_sweep_once)
+            await asyncio.sleep(interval_seconds)
+
+    asyncio.create_task(_loop())

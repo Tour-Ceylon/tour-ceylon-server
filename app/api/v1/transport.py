@@ -52,7 +52,7 @@ def send_transport_customer_confirmation_email(booking: TransportBookingDetailRe
 
 
 @router.get("/categories", response_model=List[VehicleCategoryResponse])
-async def list_active_vehicle_categories(
+def list_active_vehicle_categories(
     service: TransportService = Depends(get_transport_service)
 ):
     """
@@ -94,7 +94,7 @@ async def get_transport_quote(
         )
 
 @router.post("/bookings", response_model=TransportBookingResponse, status_code=status.HTTP_201_CREATED)
-async def create_transport_booking(
+def create_transport_booking(
     booking_data: TransportBookingCreate,
     background_tasks: BackgroundTasks,
     transport_service: TransportService = Depends(get_transport_service)
@@ -173,7 +173,7 @@ async def create_transport_booking(
         )
 
 @router.get("/bookings/me", response_model=List[TransportBookingDetailResponse], response_model_exclude={"__all__": {"internal_notes"}})
-async def list_my_transport_bookings(
+def list_my_transport_bookings(
     current_user: User = Depends(get_current_user),
     service: TransportService = Depends(get_transport_service),
 ):
@@ -182,7 +182,7 @@ async def list_my_transport_bookings(
 
 
 @router.post("/bookings/{booking_reference}/cancel", response_model=TransportBookingDetailResponse, response_model_exclude={"internal_notes"})
-async def cancel_my_transport_booking(
+def cancel_my_transport_booking(
     booking_reference: str,
     body: TransportBookingCancelRequest,
     service: TransportService = Depends(get_transport_service),
@@ -194,8 +194,12 @@ async def cancel_my_transport_booking(
     return booking
 
 
-@router.get("/bookings/{booking_reference}", response_model=TransportBookingDetailResponse, response_model_exclude={"internal_notes"})
-async def get_booking_by_reference(
+@router.get(
+    "/bookings/{booking_reference}",
+    response_model=TransportBookingDetailResponse,
+    response_model_exclude={"internal_notes", "customer_email", "customer_phone"},
+)
+def get_booking_by_reference(
     booking_reference: str,
     service: TransportService = Depends(get_transport_service)
 ):

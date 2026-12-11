@@ -1,7 +1,11 @@
 from typing import List
 from datetime import datetime
+from urllib.parse import urlparse, unquote
 from uuid import UUID
+import re
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Response, status, Query
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 import math
 
@@ -16,10 +20,109 @@ from app.schemas.listing_schema import (
     ListingSearchParams,
 )
 from app.models.enum import CurrencyCode, ListingType, ListingStatus
-from app.api.deps import require_role
+from app.api.deps import get_current_user, require_role
 from app.models.enum import UserRole
 
 router = APIRouter()
+
+_ALLOWED_MAPS_HOSTS = {
+    "maps.app.goo.gl",
+    "goo.gl",
+    "www.google.com",
+    "google.com",
+    "maps.google.com",
+    "www.google.lk",
+    "google.lk",
+}
+
+
+class ResolveMapsLinkRequest(BaseModel):
+    url: str
+
+
+def _is_allowed_maps_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse(raw_url.strip())
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _ALLOWED_MAPS_HOSTS
+
+
+def _extract_coords_from_text(text: str) -> tuple[float, float] | None:
+    decoded = unquote(text or "")
+    patterns = [
+        r"!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)",
+        r"@(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)",
+        r"[?&](?:q|query|ll|destination)=(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)",
+        r"/search/(-?\d+(?:\.\d+)?),\s*\+?(-?\d+(?:\.\d+)?)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, decoded, re.IGNORECASE)
+        if match:
+            lat, lng = float(match.group(1)), float(match.group(2))
+            if -90 <= lat <= 90 and -180 <= lng <= 180:
+                return (round(lat, 6), round(lng, 6))
+    return None
+
+
+@router.post("/resolve-maps-link")
+def resolve_google_maps_link(
+    payload: ResolveMapsLinkRequest,
+    _user=Depends(get_current_user),
+):
+    """Safely resolve a Google Maps short or full URL to latitude & longitude."""
+    url = (payload.url or "").strip()
+    if not _is_allowed_maps_url(url):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide a valid https:// Google Maps link.",
+        )
+
+    direct = _extract_coords_from_text(url)
+    if direct:
+        return {"lat": f"{direct[0]:.6f}", "lng": f"{direct[1]:.6f}", "resolvedUrl": url}
+
+    current_url = url
+    try:
+        with httpx.Client(follow_redirects=False, timeout=6.0) as client:
+            for _ in range(5):
+                resp = client.get(
+                    current_url,
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; TravelReadyTours/1.0)"},
+                )
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        break
+                    if not _is_allowed_maps_url(location):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Redirect target is not a valid Google Maps URL.",
+                        )
+                    current_url = location
+                    coords = _extract_coords_from_text(current_url)
+                    if coords:
+                        return {"lat": f"{coords[0]:.6f}", "lng": f"{coords[1]:.6f}", "resolvedUrl": current_url}
+                else:
+                    coords = _extract_coords_from_text(current_url) or _extract_coords_from_text(resp.text[:8000])
+                    if coords:
+                        return {"lat": f"{coords[0]:.6f}", "lng": f"{coords[1]:.6f}", "resolvedUrl": current_url}
+                    break
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not reach Google Maps to resolve this link.",
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="No coordinates found in this Google Maps link. Try copying the full URL or right-click → copy coordinates.",
+    )
 
 
 def get_listing_repository(db: Session = Depends(get_db)) -> ListingRepository:
@@ -28,7 +131,7 @@ def get_listing_repository(db: Session = Depends(get_db)) -> ListingRepository:
 
 
 @router.post("/", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse, status_code=status.HTTP_201_CREATED)
-async def create_listing(
+def create_listing(
     listing_data: ListingCreate,
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
@@ -188,7 +291,7 @@ def search_listings(
 
 
 @router.put("/{listing_id}", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse)
-async def update_listing(
+def update_listing(
     listing_id: UUID,
     listing_data: ListingUpdate,
     db: Session = Depends(get_db),
@@ -228,7 +331,7 @@ async def update_listing(
 
 
 @router.delete("/{listing_id}", dependencies=[Depends(require_role([UserRole.ADMIN]))], status_code=status.HTTP_204_NO_CONTENT)
-async def delete_listing(
+def delete_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -299,7 +402,7 @@ def draft_listing(
 
 
 @router.get("/type/{listing_type}", response_model=List[ListingResponse])
-async def get_listings_by_type(
+def get_listings_by_type(
     listing_type: ListingType,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -311,7 +414,7 @@ async def get_listings_by_type(
 
 
 @router.get("/active", response_model=List[ListingResponse])
-async def get_active_listings(
+def get_active_listings(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
@@ -321,8 +424,8 @@ async def get_active_listings(
     return listings
 
 
-@router.get("/inactive", response_model=List[ListingResponse])
-async def get_inactive_listings(
+@router.get("/inactive", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=List[ListingResponse])
+def get_inactive_listings(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
@@ -333,7 +436,7 @@ async def get_inactive_listings(
 
 
 @router.get("/city/{city}", response_model=List[ListingResponse])
-async def get_listings_by_city(
+def get_listings_by_city(
     city: str,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -345,7 +448,7 @@ async def get_listings_by_city(
 
 
 @router.get("/district/{district}", response_model=List[ListingResponse])
-async def get_listings_by_district(
+def get_listings_by_district(
     district: str,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -357,7 +460,7 @@ async def get_listings_by_district(
 
 
 @router.get("/currency/{currency}", response_model=List[ListingResponse])
-async def get_listings_by_currency(
+def get_listings_by_currency(
     currency: CurrencyCode,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -369,7 +472,7 @@ async def get_listings_by_currency(
 
 
 @router.get("/location/search", response_model=List[ListingResponse])
-async def search_listings_by_location(
+def search_listings_by_location(
     latitude: float = Query(..., description="Latitude coordinate"),
     longitude: float = Query(..., description="Longitude coordinate"),
     radius_km: float = Query(10.0, ge=0.1, le=100.0, description="Search radius in kilometers"),
@@ -382,8 +485,8 @@ async def search_listings_by_location(
     return listings
 
 
-@router.get("/stats/overview")
-async def get_listing_stats(
+@router.get("/stats/overview", dependencies=[Depends(require_role([UserRole.ADMIN]))])
+def get_listing_stats(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):

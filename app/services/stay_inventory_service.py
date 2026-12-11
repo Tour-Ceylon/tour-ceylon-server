@@ -986,7 +986,8 @@ class StayInventoryService:
                         "updated_at": now_dt,
                     },
                 )
-                self.db.execute(stmt)
+                with self.db.begin_nested():
+                    self.db.execute(stmt)
             except Exception:
                 for val in values_to_upsert:
                     entry = StayRoomTypeCalendar(**val)

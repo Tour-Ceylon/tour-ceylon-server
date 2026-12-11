@@ -264,7 +264,7 @@ def submit_booking_receipt(
 
 @router.get("/me", response_model=List[BookingResponse])
 @router.get("/me/", response_model=List[BookingResponse])
-async def get_my_bookings(
+def get_my_bookings(
     current_user_id: UUID = Depends(get_current_user_id),
     booking_repo: BookingRepository = Depends(get_booking_repository),
 ):
@@ -279,7 +279,7 @@ async def get_my_bookings(
 
 
 @router.get("/{booking_id}", response_model=BookingResponse)
-async def get_booking(
+def get_booking(
     booking_id: UUID,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -298,7 +298,7 @@ async def get_booking(
 
 
 @router.get("/user/{user_id}", response_model=List[BookingResponse])
-async def get_bookings_by_user(
+def get_bookings_by_user(
     user_id: UUID,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -313,7 +313,7 @@ async def get_bookings_by_user(
 
 
 @router.get("/listing/{listing_id}")
-async def get_bookings_by_listing(
+def get_bookings_by_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -413,7 +413,7 @@ async def get_bookings_by_listing(
 
 
 @router.get("/", response_model=BookingListResponse)
-async def get_bookings(
+def get_bookings(
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
     status: BookingStatus | None = Query(None),
@@ -437,7 +437,7 @@ async def get_bookings(
 
 
 @router.post("/search", response_model=BookingListResponse)
-async def search_bookings(
+def search_bookings(
     search_params: BookingSearchParams,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -457,7 +457,7 @@ async def search_bookings(
 
 
 @router.put("/{booking_id}", response_model=BookingResponse)
-async def update_booking(
+def update_booking(
     booking_id: UUID,
     booking_data: BookingUpdate,
     db: Session = Depends(get_db),
@@ -486,7 +486,7 @@ async def update_booking(
 
 
 @router.delete("/{booking_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_booking(
+def delete_booking(
     booking_id: UUID,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -510,7 +510,7 @@ async def delete_booking(
 
 
 @router.patch("/{booking_id}/status", response_model=BookingResponse)
-async def update_booking_status(
+def update_booking_status(
     booking_id: UUID,
     status_update: BookingStatusUpdate,
     db: Session = Depends(get_db),
@@ -553,7 +553,7 @@ async def update_booking_status(
 
 
 @router.patch("/{booking_id}/confirm", response_model=BookingResponse)
-async def confirm_booking(
+def confirm_booking(
     booking_id: UUID,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -581,7 +581,7 @@ async def confirm_booking(
 
 
 @router.patch("/{booking_id}/cancel", response_model=BookingResponse)
-async def cancel_booking(
+def cancel_booking(
     booking_id: UUID,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -606,7 +606,7 @@ async def cancel_booking(
 
 
 @router.patch("/{booking_id}/complete", response_model=BookingResponse)
-async def complete_booking(
+def complete_booking(
     booking_id: UUID,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -634,7 +634,7 @@ async def complete_booking(
 
 
 @router.get("/status/{status}", response_model=List[BookingResponse])
-async def get_bookings_by_status(
+def get_bookings_by_status(
     status: BookingStatus,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -647,7 +647,7 @@ async def get_bookings_by_status(
 
 
 @router.get("/user/{user_id}/status/{status}", response_model=List[BookingResponse])
-async def get_user_bookings_by_status(
+def get_user_bookings_by_status(
     user_id: UUID,
     status: BookingStatus,
     db: Session = Depends(get_db),
@@ -662,7 +662,7 @@ async def get_user_bookings_by_status(
 
 
 @router.get("/listing/{listing_id}/status/{status}", response_model=List[BookingResponse])
-async def get_listing_bookings_by_status(
+def get_listing_bookings_by_status(
     listing_id: UUID,
     status: BookingStatus,
     db: Session = Depends(get_db),
@@ -676,7 +676,7 @@ async def get_listing_bookings_by_status(
 
 
 @router.get("/stats/summary", response_model=BookingSummary)
-async def get_booking_stats(
+def get_booking_stats(
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
     _admin: User = Depends(require_role([UserRole.ADMIN])),
@@ -697,7 +697,7 @@ async def get_booking_stats(
 
 
 @router.get("/stats/revenue")
-async def get_revenue_stats(
+def get_revenue_stats(
     status: BookingStatus | None = Query(None),
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -718,7 +718,7 @@ async def get_revenue_stats(
 
 
 @router.get("/user/{user_id}/stats")
-async def get_user_booking_stats(
+def get_user_booking_stats(
     user_id: UUID,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
@@ -742,7 +742,7 @@ async def get_user_booking_stats(
 
 
 @router.get("/listing/{listing_id}/stats")
-async def get_listing_booking_stats(
+def get_listing_booking_stats(
     listing_id: UUID,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),

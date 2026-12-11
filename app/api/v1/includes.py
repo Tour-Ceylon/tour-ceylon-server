@@ -12,7 +12,7 @@ router = APIRouter()
 
 
 @router.get("/listing/{listing_id}", response_model=List[AddOnOut])
-async def get_addons_by_listing(listing_id: UUID, db: Session = Depends(get_db)):
+def get_addons_by_listing(listing_id: UUID, db: Session = Depends(get_db)):
     """Active add-ons for a listing (public: shown on the listing page).
 
     Admins create, edit and delete them under /admin/addons. The old POST and DELETE routes here

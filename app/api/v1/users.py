@@ -31,7 +31,7 @@ def get_user_repository(db: Session = Depends(get_db)) -> UserRepository:
 
 
 @router.post("/", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-async def create_user(
+def create_user(
     user_data: UserCreate,
     user_repo: UserRepository = Depends(get_user_repository),
     _admin: User = Depends(require_role([UserRole.ADMIN])),
@@ -85,7 +85,7 @@ async def create_user(
 
 @router.get("/me", response_model=UserResponse)
 @router.get("/me/", response_model=UserResponse)
-async def get_me(
+def get_me(
     current_user: User = Depends(get_current_user),
 ):
     """Get the authenticated local user resolved from Clerk auth."""
@@ -95,7 +95,7 @@ async def get_me(
 
 @router.post("/sync", response_model=UserResponse)
 @router.post("/sync/", response_model=UserResponse)
-async def sync_user(
+def sync_user(
     current_user: User = Depends(get_current_user_with_sync),
 ):
     """Idempotently resolve or auto-provision the authenticated user."""
@@ -105,16 +105,28 @@ async def sync_user(
 
 @router.post("/apply-vendor", response_model=UserResponse)
 @router.post("/apply-vendor/", response_model=UserResponse)
-async def apply_vendor(
+def apply_vendor(
     vendor_data: VendorApply,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Submit a vendor application for the currently logged-in user."""
+    """Submit a vendor application for the currently logged-in user (Stay, Safari, Experience, Transfer only)."""
+    allowed_vendor_cats = {"stay": "Stay", "safari": "Safari", "experience": "Experience", "transfer": "Transfer"}
+    clean_categories = []
+    for raw_cat in (vendor_data.categories or []):
+        mapped = allowed_vendor_cats.get(str(raw_cat).strip().lower())
+        if mapped and mapped not in clean_categories:
+            clean_categories.append(mapped)
+    if not clean_categories:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select at least one valid partner category: Stay, Safari, Experience, or Transfer. Tour packages are managed by Travel Ready Tours admins.",
+        )
+
     current_user.role = UserRole.VENDOR
     current_user.vendor_status = "pending"
     current_user.company_name = vendor_data.business_name
-    current_user.approved_categories = vendor_data.categories
+    current_user.approved_categories = clean_categories
     current_user.business_profile = {
         "phone": vendor_data.phone,
         "description": vendor_data.business_description
@@ -130,7 +142,7 @@ async def apply_vendor(
                 clerk_user_id=current_user.clerk_user_id,
                 role="vendor",
                 vendor_status="pending",
-                approved_categories=vendor_data.categories,
+                approved_categories=clean_categories,
                 company_name=vendor_data.business_name
             )
             
@@ -144,8 +156,67 @@ async def apply_vendor(
 
 
 
+from pydantic import BaseModel
+
+
+class VendorCategoryExpansionRequest(BaseModel):
+    categories: List[str]
+    note: str | None = None
+
+
+@router.post("/me/request-categories", response_model=UserResponse)
+def request_additional_vendor_categories(
+    payload: VendorCategoryExpansionRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Allow an existing approved vendor to request additional partner categories without disrupting current operations."""
+    role_str = str(current_user.role.value if hasattr(current_user.role, "value") else current_user.role).upper()
+    if role_str != UserRole.VENDOR.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only vendor accounts can request additional service categories.",
+        )
+
+    allowed_vendor_cats = {"stay": "Stay", "safari": "Safari", "experience": "Experience", "transfer": "Transfer"}
+    existing_approved = [str(c) for c in (current_user.approved_categories or [])]
+    existing_lower = {c.lower() for c in existing_approved}
+
+    requested: list[str] = []
+    for raw_cat in (payload.categories or []):
+        mapped = allowed_vendor_cats.get(str(raw_cat).strip().lower())
+        if mapped and mapped.lower() not in existing_lower and mapped not in requested:
+            requested.append(mapped)
+
+    if not requested:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select at least one new category you are not already approved for (Stay, Safari, Experience, or Transfer).",
+        )
+
+    profile = dict(current_user.business_profile or {})
+    prev_pending = [str(c) for c in (profile.get("pending_category_requests") or [])]
+    merged_pending = list(dict.fromkeys([*prev_pending, *requested]))
+    profile["pending_category_requests"] = merged_pending
+    if payload.note and payload.note.strip():
+        profile["category_request_note"] = payload.note.strip()[:500]
+    current_user.business_profile = profile
+
+    try:
+        db.add(current_user)
+        db.commit()
+        db.refresh(current_user)
+        return current_user
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to submit category request: {str(e)}",
+        )
+
+
 @router.get("/{user_id}", response_model=UserResponse)
-async def get_user(
+def get_user(
     user_id: UUID,
     db: Session = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repository),
@@ -170,7 +241,7 @@ async def get_user(
 
 
 @router.get("/email/{email}", response_model=UserResponse)
-async def get_user_by_email(
+def get_user_by_email(
     email: str,
     db: Session = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repository),
@@ -189,7 +260,7 @@ async def get_user_by_email(
 
 
 @router.get("/", response_model=UserListResponse)
-async def get_users(
+def get_users(
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
     is_active: bool = Query(None),
@@ -222,7 +293,7 @@ async def get_users(
 
 
 @router.post("/search", response_model=UserListResponse)
-async def search_users(
+def search_users(
     search_params: UserSearchParams,
     db: Session = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repository),
@@ -255,7 +326,7 @@ async def search_users(
 
 
 @router.put("/{user_id}", response_model=UserResponse)
-async def update_user(
+def update_user(
     user_id: UUID,
     user_data: UserUpdate,
     db: Session = Depends(get_db),
@@ -297,6 +368,17 @@ async def update_user(
     
     try:
         updated_user = user_repo.update(user_id, user_data)
+        if updated_user and user_data.approved_categories is not None:
+            approved_lower = {str(c).strip().lower() for c in (updated_user.approved_categories or [])}
+            profile = dict(updated_user.business_profile or {})
+            pending_reqs = profile.get("pending_category_requests")
+            if isinstance(pending_reqs, list) and pending_reqs:
+                remaining = [c for c in pending_reqs if str(c).strip().lower() not in approved_lower]
+                profile["pending_category_requests"] = remaining
+                updated_user.business_profile = profile
+                db.add(updated_user)
+                db.commit()
+                db.refresh(updated_user)
         if updated_user and updated_user.clerk_user_id:
             from app.core.auth.clerk import sync_user_metadata_to_clerk
             sync_user_metadata_to_clerk(
@@ -315,7 +397,7 @@ async def update_user(
 
 
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_user(
+def delete_user(
     user_id: UUID,
     db: Session = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repository),
@@ -332,7 +414,7 @@ async def delete_user(
 
 
 @router.patch("/{user_id}/deactivate", response_model=UserResponse)
-async def deactivate_user(
+def deactivate_user(
     user_id: UUID,
     db: Session = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repository),
@@ -351,7 +433,7 @@ async def deactivate_user(
 
 
 @router.patch("/{user_id}/activate", response_model=UserResponse)
-async def activate_user(
+def activate_user(
     user_id: UUID,
     db: Session = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repository),
@@ -370,7 +452,7 @@ async def activate_user(
 
 
 @router.get("/role/{role}", response_model=List[UserResponse])
-async def get_users_by_role(
+def get_users_by_role(
     role: UserRole,
     db: Session = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repository),
@@ -383,7 +465,7 @@ async def get_users_by_role(
 
 
 @router.get("/country/{country}", response_model=List[UserResponse])
-async def get_users_by_country(
+def get_users_by_country(
     country: str,
     db: Session = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repository),
@@ -396,7 +478,7 @@ async def get_users_by_country(
 
 
 @router.get("/stats/roles")
-async def get_user_role_stats(
+def get_user_role_stats(
     db: Session = Depends(get_db),
     user_repo: UserRepository = Depends(get_user_repository),
     current_user: User = Depends(require_role([UserRole.ADMIN])),
@@ -424,7 +506,7 @@ _VENDOR_MAX_DOC_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
 @router.post("/{user_id}/documents", response_model=UserResponse, status_code=status.HTTP_200_OK)
-async def upload_vendor_documents(
+def upload_vendor_documents(
     user_id: UUID,
     files: List[UploadFile] = File(...),
     db: Session = Depends(get_db),
@@ -466,7 +548,7 @@ async def upload_vendor_documents(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"'{upload.filename}': unsupported type '{ct}'. Allowed: JPEG, PNG, PDF.",
             )
-        file_bytes = upload.file.read()
+        file_bytes = upload.file.read(_VENDOR_MAX_DOC_BYTES + 1)
         if not file_bytes:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -476,6 +558,17 @@ async def upload_vendor_documents(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"'{upload.filename}': file exceeds 10 MB limit.",
+            )
+        is_valid_doc = (
+            file_bytes.startswith(b"\xff\xd8\xff")
+            or file_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+            or file_bytes.startswith(b"%PDF-")
+            or (len(file_bytes) >= 12 and file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WEBP")
+        )
+        if not is_valid_doc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"'{upload.filename}': file content does not match a valid JPEG, PNG, WebP, or PDF.",
             )
         validated.append((file_bytes, upload.filename or "document"))
 

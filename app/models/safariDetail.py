@@ -37,5 +37,6 @@ class SafariDetail(Base, UUIDMixin):
     accessibility_info = Column(String, nullable=True)
     best_season = Column(String, nullable=True)
     wildlife_highlights = Column(JSON, nullable=True)
+    extra_details = Column(JSON, nullable=True)
 
     listing = relationship("Listing", back_populates="safari_detail")

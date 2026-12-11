@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Optional
 from uuid import UUID
@@ -197,7 +197,7 @@ class BookingRepository:
                 new_status=status,
                 changed_by_type=changed_by_type,
                 changed_by_user_id=changed_by_user_id,
-                changed_at=datetime.utcnow(),
+                changed_at=datetime.now(timezone.utc),
             )
             self.db.add(history)
             self.db.commit()

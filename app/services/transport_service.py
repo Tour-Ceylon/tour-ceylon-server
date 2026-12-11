@@ -14,6 +14,7 @@ from app.models.vehicleCategory import VehicleCategory
 from app.models.transportBooking import TransportBooking
 from app.integrations.geoapify import geoapify_routing_service
 from app.integrations.google_maps import google_maps_service
+from app.integrations.here_routing import here_routing_service
 from app.integrations.local_distance import estimate_distance_matrix
 from app.schemas.transport_schema import (
     TransportEstimateRequest,
@@ -46,7 +47,7 @@ class TransportService:
             request.destination_lng,
         )
 
-        # 1. Get distance and duration from the cheapest hosted routing provider first.
+        # 1. Get distance and duration: cache -> Google Maps -> HERE Routing -> Geoapify -> local estimate.
         distance_info = None
         if origin_coordinates and destination_coordinates:
             distance_info = self._get_cached_route(
@@ -57,10 +58,21 @@ class TransportService:
             )
 
             if not distance_info:
+                distance_info = await google_maps_service.get_route_by_coordinates(
+                    origin_coordinates,
+                    destination_coordinates,
+                )
+            if not distance_info:
+                distance_info = await here_routing_service.get_route_by_coordinates(
+                    origin_coordinates,
+                    destination_coordinates,
+                )
+            if not distance_info:
                 distance_info = await geoapify_routing_service.get_route_by_coordinates(
                     origin_coordinates,
                     destination_coordinates,
                 )
+            if distance_info:
                 self._cache_route(
                     request.pickup_location,
                     request.destination_location,
@@ -70,21 +82,27 @@ class TransportService:
                 )
 
         if not distance_info:
-            distance_info = await geoapify_routing_service.get_distance_matrix(
-                request.pickup_location,
-                request.destination_location
-            )
-
-        if not distance_info and os.getenv("GOOGLE_MAPS_FALLBACK", "").lower() == "true":
             distance_info = await google_maps_service.get_distance_matrix(
                 request.pickup_location,
-                request.destination_location
+                request.destination_location,
+            )
+
+        if not distance_info:
+            distance_info = await here_routing_service.get_distance_matrix(
+                request.pickup_location,
+                request.destination_location,
+            )
+
+        if not distance_info:
+            distance_info = await geoapify_routing_service.get_distance_matrix(
+                request.pickup_location,
+                request.destination_location,
             )
 
         if not distance_info:
             distance_info = estimate_distance_matrix(
                 request.pickup_location,
-                request.destination_location
+                request.destination_location,
             )
         
         if not distance_info:

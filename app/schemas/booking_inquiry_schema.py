@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -83,7 +83,7 @@ class CartItemSchema(BaseModel):
                 return datetime.strptime(val[:10], "%Y-%m-%d")
             except ValueError:
                 pass
-        return datetime.utcnow()
+        return datetime.now(timezone.utc)
 
     @field_validator("travel_date_end", mode="before")
     @classmethod

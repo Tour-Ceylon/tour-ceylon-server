@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     # ---------------------------------------------------
     # APP CONFIG
     # ---------------------------------------------------
-    APP_NAME: str = "Tour Ceylon API"
+    APP_NAME: str = "Travel Ready Tours API"
     ENV: str = "development"  # development | staging | production
     DEBUG: bool = True
 
