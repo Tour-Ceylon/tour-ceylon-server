@@ -110,11 +110,23 @@ def apply_vendor(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Submit a vendor application for the currently logged-in user."""
+    """Submit a vendor application for the currently logged-in user (Stay, Safari, Experience, Transfer only)."""
+    allowed_vendor_cats = {"stay": "Stay", "safari": "Safari", "experience": "Experience", "transfer": "Transfer"}
+    clean_categories = []
+    for raw_cat in (vendor_data.categories or []):
+        mapped = allowed_vendor_cats.get(str(raw_cat).strip().lower())
+        if mapped and mapped not in clean_categories:
+            clean_categories.append(mapped)
+    if not clean_categories:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select at least one valid partner category: Stay, Safari, Experience, or Transfer. Tour packages are managed by Travel Ready Tours admins.",
+        )
+
     current_user.role = UserRole.VENDOR
     current_user.vendor_status = "pending"
     current_user.company_name = vendor_data.business_name
-    current_user.approved_categories = vendor_data.categories
+    current_user.approved_categories = clean_categories
     current_user.business_profile = {
         "phone": vendor_data.phone,
         "description": vendor_data.business_description
@@ -130,7 +142,7 @@ def apply_vendor(
                 clerk_user_id=current_user.clerk_user_id,
                 role="vendor",
                 vendor_status="pending",
-                approved_categories=vendor_data.categories,
+                approved_categories=clean_categories,
                 company_name=vendor_data.business_name
             )
             
@@ -142,6 +154,65 @@ def apply_vendor(
             detail=f"Failed to apply as vendor: {str(e)}"
         )
 
+
+
+from pydantic import BaseModel
+
+
+class VendorCategoryExpansionRequest(BaseModel):
+    categories: List[str]
+    note: str | None = None
+
+
+@router.post("/me/request-categories", response_model=UserResponse)
+def request_additional_vendor_categories(
+    payload: VendorCategoryExpansionRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Allow an existing approved vendor to request additional partner categories without disrupting current operations."""
+    role_str = str(current_user.role.value if hasattr(current_user.role, "value") else current_user.role).upper()
+    if role_str != UserRole.VENDOR.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only vendor accounts can request additional service categories.",
+        )
+
+    allowed_vendor_cats = {"stay": "Stay", "safari": "Safari", "experience": "Experience", "transfer": "Transfer"}
+    existing_approved = [str(c) for c in (current_user.approved_categories or [])]
+    existing_lower = {c.lower() for c in existing_approved}
+
+    requested: list[str] = []
+    for raw_cat in (payload.categories or []):
+        mapped = allowed_vendor_cats.get(str(raw_cat).strip().lower())
+        if mapped and mapped.lower() not in existing_lower and mapped not in requested:
+            requested.append(mapped)
+
+    if not requested:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select at least one new category you are not already approved for (Stay, Safari, Experience, or Transfer).",
+        )
+
+    profile = dict(current_user.business_profile or {})
+    prev_pending = [str(c) for c in (profile.get("pending_category_requests") or [])]
+    merged_pending = list(dict.fromkeys([*prev_pending, *requested]))
+    profile["pending_category_requests"] = merged_pending
+    if payload.note and payload.note.strip():
+        profile["category_request_note"] = payload.note.strip()[:500]
+    current_user.business_profile = profile
+
+    try:
+        db.add(current_user)
+        db.commit()
+        db.refresh(current_user)
+        return current_user
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to submit category request: {str(e)}",
+        )
 
 
 @router.get("/{user_id}", response_model=UserResponse)
@@ -297,6 +368,17 @@ def update_user(
     
     try:
         updated_user = user_repo.update(user_id, user_data)
+        if updated_user and user_data.approved_categories is not None:
+            approved_lower = {str(c).strip().lower() for c in (updated_user.approved_categories or [])}
+            profile = dict(updated_user.business_profile or {})
+            pending_reqs = profile.get("pending_category_requests")
+            if isinstance(pending_reqs, list) and pending_reqs:
+                remaining = [c for c in pending_reqs if str(c).strip().lower() not in approved_lower]
+                profile["pending_category_requests"] = remaining
+                updated_user.business_profile = profile
+                db.add(updated_user)
+                db.commit()
+                db.refresh(updated_user)
         if updated_user and updated_user.clerk_user_id:
             from app.core.auth.clerk import sync_user_metadata_to_clerk
             sync_user_metadata_to_clerk(

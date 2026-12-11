@@ -143,6 +143,7 @@ class AdminSafariDetail(BaseModel):
     accessibility_info: str | None = Field(default=None, alias="accessibilityInfo")
     best_season: str | None = Field(default=None, alias="bestSeason")
     wildlife_highlights: list[str] = Field(default_factory=list, alias="wildlifeHighlights")
+    extra_details: dict | None = Field(default=None, alias="extraDetails")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
@@ -362,6 +363,7 @@ class AdminActivityDetail(BaseModel):
     accessibility_info: str | None = Field(default=None, alias="accessibilityInfo")
     highlights: list[str] = Field(default_factory=list)
     availability_notes: str | None = Field(default=None, alias="availabilityNotes")
+    extra_details: dict | None = Field(default=None, alias="extraDetails")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 

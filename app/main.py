@@ -190,6 +190,16 @@ def _run_hold_sweep_once() -> None:
             logging.info("Released %d stale payment hold(s)", len(notices))
     except Exception as exc:
         logging.warning("Stale hold sweep failed: %s", exc)
+
+    try:
+        from app.services.booking_inquiry_service import BookingInquiryService
+
+        abandoned_ttl = max(5, int(os.getenv("ABANDONED_CHECKOUT_TTL_MINUTES", "30")))
+        expired_count = BookingInquiryService(db).release_abandoned_online_inquiries(ttl_minutes=abandoned_ttl)
+        if expired_count:
+            logging.info("Released %d abandoned unpaid online inquiry hold(s)", expired_count)
+    except Exception as exc:
+        logging.warning("Abandoned checkout sweep failed: %s", exc)
     finally:
         db.close()
 

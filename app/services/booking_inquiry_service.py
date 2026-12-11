@@ -74,9 +74,18 @@ class BookingInquiryService:
             # Create the inquiry (Pending vendor review & confirmation)
             db_inquiry = self.repository.create(inquiry_data)
             
-            # Immediately reserve/provision room units and refresh calendar
+            # Immediately reserve/provision room units or Safari/Experience capacity
             try:
                 self._auto_provision_stay_bookings(db_inquiry)
+            except HTTPException:
+                # Overbooking / sold-out race condition: cancel the inquiry and surface 409 immediately
+                try:
+                    db_inquiry.status = InquiryStatus.CANCELLED
+                    self.db.add(db_inquiry)
+                    self.db.commit()
+                except Exception:
+                    self.db.rollback()
+                raise
             except Exception as auto_ex:
                 logger.error(f"Error auto-provisioning stay booking on inquiry creation: {auto_ex}")
             
@@ -244,6 +253,7 @@ class BookingInquiryService:
             try:
                 self._release_stay_bookings(db_inquiry)
             except Exception as rel_ex:
+                self.db.rollback()
                 logger.error(f"Error releasing bookings for {db_inquiry.reference}: {rel_ex}")
             self._release_card_hold(db_inquiry, rejected=not by_customer)
 
@@ -271,6 +281,7 @@ class BookingInquiryService:
             if notice is not None:
                 payment_notifications.send_release_notice(notice)
         except Exception as pay_ex:
+            self.db.rollback()
             logger.error(f"Could not release/refund payment for {db_inquiry.reference}: {pay_ex}")
 
     def _notify_status(self, db_inquiry: BookingInquiry, status_value: InquiryStatus) -> None:
@@ -279,6 +290,7 @@ class BookingInquiryService:
 
             NotificationService(self.db).create_booking_status_notification(db_inquiry, status_value.value)
         except Exception as notif_ex:  # never let a notification problem break a status change
+            self.db.rollback()
             logger.error(f"Could not create notification for {db_inquiry.reference}: {notif_ex}")
 
     def update_inquiry_status(self, inquiry_id: UUID, status: InquiryStatus) -> Optional[BookingInquiryDetailed]:
@@ -992,30 +1004,83 @@ class BookingInquiryService:
                         self.db.add(b_item)
                         self.db.flush()
 
-                    # Reserve capacity in AvailabilityCalendar
-                    avail_cal = self.db.query(AvailabilityCalendar).filter(
-                        AvailabilityCalendar.variant_id == variant.id,
-                        func.date(AvailabilityCalendar.service_date) == check_in
-                    ).first()
-                    cap = variant.capacity_max or 10
+                    # Lock parent ListingVariant first to serialize first-booking AvailabilityCalendar creation
+                    variant_lock_q = self.db.query(ListingVariant).filter(ListingVariant.id == variant.id)
+                    try:
+                        variant_lock_q = variant_lock_q.with_for_update()
+                    except Exception:
+                        pass
+                    locked_variant = variant_lock_q.first() or variant
+
+                    # Resolve daily available units from Safari/Experience extra_details if configured
+                    cap = locked_variant.capacity_max or 10
+                    try:
+                        if listing.listing_type == ListingType.SAFARI and getattr(listing, "safari_detail", None):
+                            pkgs = (listing.safari_detail.extra_details or {}).get("jeepPackages") or []
+                            matched_pkg = next(
+                                (p for p in pkgs if p.get("name") and str(p["name"]).lower() in str(locked_variant.name or "").lower()),
+                                None,
+                            )
+                            if matched_pkg and int(matched_pkg.get("availableUnits") or 0) > 0:
+                                cap = int(matched_pkg["availableUnits"])
+                        elif listing.listing_type == ListingType.EXPERIENCE and getattr(listing, "activity_detail", None):
+                            pkgs = (listing.activity_detail.extra_details or {}).get("packages") or []
+                            matched_pkg = next(
+                                (p for p in pkgs if p.get("name") and str(p["name"]).lower() == str(locked_variant.name or "").lower()),
+                                None,
+                            )
+                            if matched_pkg and int(matched_pkg.get("availableUnits") or 0) > 0:
+                                cap = int(matched_pkg["availableUnits"])
+                    except Exception:
+                        pass
+
+                    # Reserve capacity atomically in AvailabilityCalendar with row lock + overbooking check
+                    avail_q = self.db.query(AvailabilityCalendar).filter(
+                        AvailabilityCalendar.variant_id == locked_variant.id,
+                        func.date(AvailabilityCalendar.service_date) == check_in,
+                    )
+                    try:
+                        avail_q = avail_q.with_for_update()
+                    except Exception:
+                        pass
+                    avail_cal = avail_q.first()
+
+                    # For per-vehicle / per-group packages, each booking consumes 1 unit; per-person consumes qty
+                    booking_unit_val = str(getattr(locked_variant.booking_unit, "value", locked_variant.booking_unit) or "").lower()
+                    units_needed = 1 if booking_unit_val in ("per_vehicle", "per_group") else qty
+
                     if not avail_cal:
+                        if cap < units_needed:
+                            self.db.rollback()
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail=f"Not enough availability for {listing.title} on {check_in}.",
+                            )
                         avail_cal = AvailabilityCalendar(
-                            variant_id=variant.id,
+                            variant_id=locked_variant.id,
                             service_date=check_in,
                             total_capacity=cap,
-                            reserved_capacity=qty,
-                            available_capacity=max(0, cap - qty),
-                            available_status="OPEN" if (cap - qty) > 0 else "SOLD_OUT"
+                            reserved_capacity=units_needed,
+                            available_capacity=max(0, cap - units_needed),
+                            available_status="OPEN" if (cap - units_needed) > 0 else "SOLD_OUT",
                         )
                         self.db.add(avail_cal)
                     else:
-                        avail_cal.reserved_capacity = (avail_cal.reserved_capacity or 0) + qty
+                        if (avail_cal.available_capacity or 0) < units_needed:
+                            self.db.rollback()
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail=f"Sorry, {listing.title} is fully booked on {check_in}.",
+                            )
+                        avail_cal.reserved_capacity = (avail_cal.reserved_capacity or 0) + units_needed
                         avail_cal.available_capacity = max(0, (avail_cal.total_capacity or cap) - avail_cal.reserved_capacity)
                         if avail_cal.available_capacity == 0:
                             avail_cal.available_status = "SOLD_OUT"
                     self.db.flush()
                     self.db.commit()
                     logger.info(f"Auto-provisioned {listing.listing_type.value} booking and reserved capacity for inquiry {db_inquiry.reference} on {listing.title}")
+                except HTTPException:
+                    raise
                 except Exception as non_stay_err:
                     self.db.rollback()
                     logger.error(f"Error provisioning non-stay booking for inquiry {db_inquiry.reference}: {non_stay_err}")
@@ -1045,14 +1110,93 @@ class BookingInquiryService:
                 self.db.flush()
                 if room_type_ids:
                     try:
-                        inv_svc = StayInventoryService(self.db)
-                        inv_svc.refresh_calendar(sb.property_id, room_type_ids, sb.check_in_date, sb.check_out_date - timedelta(days=1))
+                        with self.db.begin_nested():
+                            inv_svc = StayInventoryService(self.db)
+                            inv_svc.refresh_calendar(sb.property_id, room_type_ids, sb.check_in_date, sb.check_out_date - timedelta(days=1))
                     except Exception as cal_err:
                         logger.error(f"Error refreshing calendar on release: {cal_err}")
+            # Also release non-stay (Safari / Experience / Tour) AvailabilityCalendar capacity
+            if db_inquiry.booking_id:
+                from app.models.bookingItem import BookingItem
+                from app.models.availabilityCalendar import AvailabilityCalendar
+                from app.models.listingVariant import ListingVariant
+                from sqlalchemy import func
+
+                parent_booking = self.db.query(Booking).filter(Booking.id == db_inquiry.booking_id).first()
+                if parent_booking and parent_booking.status != BookingStatus.CANCELLED:
+                    parent_booking.status = BookingStatus.CANCELLED
+                    b_items = self.db.query(BookingItem).filter(BookingItem.booking_id == parent_booking.id).all()
+                    for b_item in b_items:
+                        if not b_item.variant_id or not b_item.travel_date:
+                            continue
+                        variant_obj = self.db.query(ListingVariant).filter(ListingVariant.id == b_item.variant_id).first()
+                        unit_val = str(getattr(variant_obj.booking_unit, "value", variant_obj.booking_unit) or "").lower() if variant_obj else ""
+                        units_to_restore = 1 if unit_val in ("per_vehicle", "per_group") else max(1, int(b_item.quantity or 1))
+                        avail_q = self.db.query(AvailabilityCalendar).filter(
+                            AvailabilityCalendar.variant_id == b_item.variant_id,
+                            func.date(AvailabilityCalendar.service_date) == b_item.travel_date,
+                        )
+                        try:
+                            avail_q = avail_q.with_for_update()
+                        except Exception:
+                            pass
+                        avail_cal = avail_q.first()
+                        if avail_cal:
+                            avail_cal.reserved_capacity = max(0, (avail_cal.reserved_capacity or 0) - units_to_restore)
+                            avail_cal.available_capacity = min(
+                                avail_cal.total_capacity or 0,
+                                (avail_cal.available_capacity or 0) + units_to_restore,
+                            )
+                            if avail_cal.available_capacity > 0:
+                                avail_cal.available_status = "OPEN"
+
             self.db.commit()
         except Exception as ex:
             self.db.rollback()
             logger.error(f"Failed to release stay bookings for inquiry {db_inquiry.reference}: {ex}")
+
+    def release_abandoned_online_inquiries(self, ttl_minutes: int = 30) -> int:
+        """
+        Expire PENDING online-payment inquiries older than `ttl_minutes` that never
+        completed PayHere checkout (no AUTHORIZED or SUCCEEDED payment), freeing held
+        rooms and safari/experience slots automatically.
+        """
+        from datetime import timedelta
+        from app.models.enum import PaymentMethod
+        from app.payments.models import PaymentTransaction
+        from app.payments.constants import PaymentStatus as TxStatus, TargetType
+
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=ttl_minutes)
+        stale_inquiries = (
+            self.db.query(BookingInquiry)
+            .filter(
+                BookingInquiry.status == InquiryStatus.PENDING,
+                BookingInquiry.payment_method == PaymentMethod.ONLINE,
+                BookingInquiry.created_at < cutoff,
+            )
+            .all()
+        )
+        released = 0
+        for inq in stale_inquiries:
+            has_live_payment = (
+                self.db.query(PaymentTransaction.id)
+                .filter(
+                    PaymentTransaction.target_type == TargetType.BOOKING_INQUIRY.value,
+                    PaymentTransaction.target_id == inq.id,
+                    PaymentTransaction.status.in_([TxStatus.AUTHORIZED.value, TxStatus.SUCCEEDED.value]),
+                )
+                .first()
+                is not None
+            )
+            if has_live_payment:
+                continue
+            try:
+                self.transition_status(inq, InquiryStatus.CANCELLED, by_customer=False)
+                released += 1
+            except Exception as exc:
+                self.db.rollback()
+                logger.warning("Could not expire abandoned inquiry %s: %s", inq.reference, exc)
+        return released
 
 
     def _auto_provision_transport_booking(self, db_inquiry: BookingInquiry, inquiry_data: 'BookingInquiryCreate') -> None:

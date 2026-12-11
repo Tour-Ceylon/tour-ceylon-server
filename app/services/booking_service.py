@@ -612,13 +612,20 @@ class BookingService:
                     if any(b.start_date <= night_date <= b.end_date for b in blocks if b.variant_id == item.variant_id):
                         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Selected variant is blocked on {night_date}.")
 
+                    # Lock the parent ListingVariant row first to serialize first-booking calendar row creation.
+                    variant_query = self.db.query(ListingVariant).filter(ListingVariant.id == item.variant_id)
+                    try:
+                        variant_query = variant_query.with_for_update()
+                    except Exception:
+                        pass
+                    variant = variant_query.first()
+
                     avail_cal = self.db.query(AvailabilityCalendar).filter(
                         AvailabilityCalendar.variant_id == item.variant_id,
                         func.date(AvailabilityCalendar.service_date) == night_date
                     ).with_for_update().first()
 
                     if not avail_cal:
-                        variant = self.db.query(ListingVariant).filter(ListingVariant.id == item.variant_id).first()
                         cap = variant.capacity_max or 1 if variant else 1
                         if cap < item.quantity:
                             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Insufficient capacity on {night_date}.")
