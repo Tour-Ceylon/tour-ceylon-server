@@ -3,7 +3,9 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.api.deps import get_current_user
 from app.config.database import get_db
+from app.models.user import User
 from app.repositories.guest_review_repo import GuestReviewRepository
 from app.schemas.guest_review_schema import GuestReviewCreate, GuestReviewResponse
 
@@ -16,11 +18,12 @@ def get_guest_review_repository(db: Session = Depends(get_db)) -> GuestReviewRep
 
 
 @router.post("/", response_model=GuestReviewResponse, status_code=status.HTTP_201_CREATED)
-async def create_guest_review(
+def create_guest_review(
     review_data: GuestReviewCreate,
+    current_user: User = Depends(get_current_user),
     review_repo: GuestReviewRepository = Depends(get_guest_review_repository)
 ):
-    """Create a new guest review"""
+    """Create a new guest review (authenticated users only)."""
     try:
         review = review_repo.create(review_data)
         return review
@@ -32,7 +35,7 @@ async def create_guest_review(
 
 
 @router.get("/listing/{listing_id}", response_model=List[GuestReviewResponse])
-async def get_guest_reviews_by_listing(
+def get_guest_reviews_by_listing(
     listing_id: UUID,
     review_repo: GuestReviewRepository = Depends(get_guest_review_repository)
 ):

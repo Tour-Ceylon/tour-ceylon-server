@@ -8,8 +8,9 @@ from fastapi import HTTPException, status
 
 
 class InMemoryRateLimiter:
-    def __init__(self):
+    def __init__(self, max_keys: int = 10000):
         self._lock = Lock()
+        self._max_keys = max_keys
         self._events = defaultdict(deque)
 
     def check(self, key: str, limit: int, window_seconds: int) -> None:
@@ -17,6 +18,15 @@ class InMemoryRateLimiter:
         cutoff = now - window_seconds
 
         with self._lock:
+            # Periodic cleanup to prevent unbounded memory growth over time
+            if len(self._events) >= self._max_keys and key not in self._events:
+                stale_keys = [k for k, q in self._events.items() if not q or q[-1] < cutoff]
+                for k in stale_keys:
+                    self._events.pop(k, None)
+                if len(self._events) >= self._max_keys:
+                    oldest_key = next(iter(self._events))
+                    self._events.pop(oldest_key, None)
+
             bucket = self._events[key]
             while bucket and bucket[0] < cutoff:
                 bucket.popleft()
@@ -67,4 +77,35 @@ def enforce_payment_link_rate_limit(client_ip: str) -> None:
         key=f"payments:link:{client_ip}",
         limit=limit,
         window_seconds=window_seconds,
+    )
+
+
+_otp_limiter = InMemoryRateLimiter()
+
+
+def enforce_otp_rate_limit(client_ip: str, email: str) -> None:
+    """Rate limit OTP send/verify per email (prevents inbox bombing & brute force) and per IP."""
+    email_key = (email or "").strip().lower()
+    if email_key:
+        _otp_limiter.check(
+            key=f"otp:email:{email_key}",
+            limit=int(os.getenv("OTP_EMAIL_RATE_LIMIT", "5")),
+            window_seconds=int(os.getenv("OTP_RATE_WINDOW_SECONDS", "60")),
+        )
+    _otp_limiter.check(
+        key=f"otp:ip:{client_ip}",
+        limit=int(os.getenv("OTP_IP_RATE_LIMIT", "20")),
+        window_seconds=int(os.getenv("OTP_RATE_WINDOW_SECONDS", "60")),
+    )
+
+
+_public_booking_limiter = InMemoryRateLimiter()
+
+
+def enforce_public_booking_rate_limit(client_ip: str) -> None:
+    """Rate limit public booking/inquiry creation per IP to prevent DB/SMTP spam."""
+    _public_booking_limiter.check(
+        key=f"booking:create:{client_ip}",
+        limit=int(os.getenv("PUBLIC_BOOKING_RATE_LIMIT", "15")),
+        window_seconds=int(os.getenv("PUBLIC_BOOKING_RATE_WINDOW_SECONDS", "60")),
     )

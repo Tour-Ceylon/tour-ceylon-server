@@ -98,7 +98,7 @@ def ensure_property_access(current_user: User, repo: StayRepository, property_id
 
 
 @router.patch("/{property_id}", response_model=StayPropertyResponse, response_model_by_alias=True)
-async def patch_stay_property(
+def patch_stay_property(
     property_id: UUID,
     payload: StayPropertyUpdate,
     current_user: User = Depends(require_stay_vendor),
@@ -153,6 +153,17 @@ async def upload_stay_images(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{upload.filename or 'File'} is empty")
         if len(data) > MAX_UPLOAD_IMAGE_BYTES:
             raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=f"{upload.filename or 'File'} is larger than 10 MB")
+        is_valid_magic = (
+            data.startswith(b"\xff\xd8\xff")
+            or data.startswith(b"\x89PNG\r\n\x1a\n")
+            or data.startswith((b"GIF87a", b"GIF89a"))
+            or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+        )
+        if not is_valid_magic:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail=f"{upload.filename or 'File'} content does not match a valid JPEG, PNG, WebP, or GIF image",
+            )
         try:
             result = await run_in_threadpool(upload_image, data, folder)
         except CloudinaryIntegrationError as exc:
@@ -171,7 +182,7 @@ async def upload_stay_images(
 
 
 @router.post("/", response_model=StayPropertyResponse, response_model_by_alias=True, status_code=status.HTTP_201_CREATED)
-async def create_stay_property(
+def create_stay_property(
     payload: StayPropertyCreate,
     current_user: User = Depends(require_stay_vendor),
     repo: StayRepository = Depends(get_stay_repository),
@@ -208,7 +219,7 @@ def get_stay_property(
 
 
 @router.put("/{property_id}", response_model=StayPropertyResponse, response_model_by_alias=True)
-async def update_stay_property(
+def update_stay_property(
     property_id: UUID,
     payload: StayPropertyCreate,
     current_user: User = Depends(require_stay_vendor),
@@ -234,7 +245,7 @@ async def update_stay_property(
 
 
 @router.get("/{property_id}/inventory", response_model=StayInventoryResponse, response_model_by_alias=True)
-async def get_stay_inventory(
+def get_stay_inventory(
     property_id: UUID,
     current_user: User = Depends(require_stay_vendor),
     repo: StayRepository = Depends(get_stay_repository),
@@ -248,7 +259,7 @@ async def get_stay_inventory(
 
 
 @router.post("/{property_id}/room-types", response_model=StayRoomTypeResponse, response_model_by_alias=True, status_code=status.HTTP_201_CREATED)
-async def create_room_type(
+def create_room_type(
     property_id: UUID,
     payload: StayRoomTypeCreate,
     current_user: User = Depends(require_stay_vendor),
@@ -263,7 +274,7 @@ async def create_room_type(
 
 
 @router.patch("/{property_id}/room-types/{room_type_id}", response_model=StayRoomTypeResponse, response_model_by_alias=True)
-async def update_room_type(
+def update_room_type(
     property_id: UUID,
     room_type_id: UUID,
     payload: StayRoomTypeUpdate,
@@ -279,7 +290,7 @@ async def update_room_type(
 
 
 @router.delete("/{property_id}/room-types/{room_type_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_room_type(
+def delete_room_type(
     property_id: UUID,
     room_type_id: UUID,
     current_user: User = Depends(require_stay_vendor),
@@ -294,7 +305,7 @@ async def delete_room_type(
 
 
 @router.post("/{property_id}/room-units", response_model=StayRoomUnitResponse, response_model_by_alias=True, status_code=status.HTTP_201_CREATED)
-async def create_room_unit(
+def create_room_unit(
     property_id: UUID,
     payload: StayRoomUnitCreate,
     current_user: User = Depends(require_stay_vendor),
@@ -309,7 +320,7 @@ async def create_room_unit(
 
 
 @router.patch("/{property_id}/room-units/{room_unit_id}", response_model=StayRoomUnitResponse, response_model_by_alias=True)
-async def update_room_unit(
+def update_room_unit(
     property_id: UUID,
     room_unit_id: UUID,
     payload: StayRoomUnitUpdate,
@@ -325,7 +336,7 @@ async def update_room_unit(
 
 
 @router.delete("/{property_id}/room-units/{room_unit_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_room_unit(
+def delete_room_unit(
     property_id: UUID,
     room_unit_id: UUID,
     current_user: User = Depends(require_stay_vendor),
@@ -340,7 +351,7 @@ async def delete_room_unit(
 
 
 @router.get("/{property_id}/calendar", response_model=StayCalendarResponse, response_model_by_alias=True)
-async def get_property_calendar(
+def get_property_calendar(
     property_id: UUID,
     start_date: date = Query(..., alias="startDate"),
     end_date: date = Query(..., alias="endDate"),
@@ -357,7 +368,7 @@ async def get_property_calendar(
 
 
 @router.get("/{property_id}/blocks", response_model=StayRoomBlockListResponse, response_model_by_alias=True)
-async def list_property_blocks(
+def list_property_blocks(
     property_id: UUID,
     room_type_id: UUID | None = Query(None, alias="roomTypeId"),
     start_date: date | None = Query(None, alias="startDate"),
@@ -379,7 +390,7 @@ async def list_property_blocks(
 
 
 @router.post("/{property_id}/blocks", response_model=StayRoomBlockResponse, response_model_by_alias=True, status_code=status.HTTP_201_CREATED)
-async def create_room_block(
+def create_room_block(
     property_id: UUID,
     payload: StayRoomBlockCreate,
     current_user: User = Depends(require_stay_vendor),
@@ -394,7 +405,7 @@ async def create_room_block(
 
 
 @router.delete("/{property_id}/blocks/{block_id}", response_model=StayRoomBlockResponse, response_model_by_alias=True)
-async def release_room_block(
+def release_room_block(
     property_id: UUID,
     block_id: UUID,
     current_user: User = Depends(require_stay_vendor),
@@ -409,7 +420,7 @@ async def release_room_block(
 
 
 @router.get("/{property_id}/bookings", response_model=StayBookingListResponse, response_model_by_alias=True)
-async def list_property_bookings(
+def list_property_bookings(
     property_id: UUID,
     current_user: User = Depends(require_stay_vendor),
     repo: StayRepository = Depends(get_stay_repository),
@@ -427,7 +438,7 @@ class StayBookingStatusPayload(BaseModel):
 
 
 @router.patch("/{property_id}/bookings/{stay_booking_id}/status", response_model=StayBookingResponse, response_model_by_alias=True)
-async def update_property_booking_status(
+def update_property_booking_status(
     property_id: UUID,
     stay_booking_id: UUID,
     payload: StayBookingStatusPayload,
@@ -490,7 +501,7 @@ async def update_property_booking_status(
 
 
 @router.patch("/{property_id}/bookings/{stay_booking_id}/dates", response_model=StayBookingResponse, response_model_by_alias=True)
-async def update_property_booking_dates(
+def update_property_booking_dates(
     property_id: UUID,
     stay_booking_id: UUID,
     payload: StayBookingDatesUpdate,

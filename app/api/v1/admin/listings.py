@@ -82,12 +82,14 @@ async def create_stay_listing(
 
 @router.post(
     "/tour",
+    dependencies=[Depends(require_role([UserRole.ADMIN]))],
     response_model=TourListingResponse,
     response_model_by_alias=True,
     status_code=status.HTTP_201_CREATED,
 )
 @router.post(
     "/tour/",
+    dependencies=[Depends(require_role([UserRole.ADMIN]))],
     response_model=TourListingResponse,
     response_model_by_alias=True,
     status_code=status.HTTP_201_CREATED,
@@ -179,11 +181,13 @@ def get_stay_listings(
 
 @router.get(
     "/tour",
+    dependencies=[Depends(require_role([UserRole.ADMIN]))],
     response_model=list[TourListingResponse],
     response_model_by_alias=True,
 )
 @router.get(
     "/tour/",
+    dependencies=[Depends(require_role([UserRole.ADMIN]))],
     response_model=list[TourListingResponse],
     response_model_by_alias=True,
 )

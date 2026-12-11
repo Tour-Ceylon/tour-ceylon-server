@@ -160,3 +160,11 @@ api_router.include_router(
     prefix="/payments",
     tags=["payments"]
 )
+
+from app.api.v1.finance import router as finance_router  # noqa: E402
+
+api_router.include_router(
+    finance_router,
+    prefix="/finance",
+    tags=["finance"]
+)

@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 import logging
 from dataclasses import dataclass
@@ -22,10 +23,13 @@ logger = logging.getLogger("app.auth")
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
+_jwks_lock = threading.Lock()
 _jwks_cache: dict | None = None
 _jwks_cached_at = 0.0
 _jwks_ttl_seconds = 300
+_clerk_profile_lock = threading.Lock()
 _clerk_profile_cache: dict[str, tuple[float, dict]] = {}
+_CLERK_PROFILE_CACHE_MAX = 2000
 
 
 def _clerk_backend_api_url() -> str:
@@ -52,42 +56,46 @@ def _get_jwks() -> dict:
     global _jwks_cache, _jwks_cached_at
 
     if _jwks_cache and (time.time() - _jwks_cached_at) < _jwks_ttl_seconds:
-        logger.debug(
-            "auth.jwks_cache_hit url=%s age_seconds=%.2f ttl_seconds=%s",
-            _clerk_jwks_url(),
-            time.time() - _jwks_cached_at,
-            _jwks_ttl_seconds,
-        )
         return _jwks_cache
 
-    try:
-        with httpx.Client(timeout=10.0) as client:
-            response = client.get(_clerk_jwks_url())
-            response.raise_for_status()
-            jwks_payload = response.json()
-    except HTTPException:
-        raise
-    except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Unable to fetch Clerk JWKS. Please verify Clerk issuer/JWKS configuration.",
-        ) from exc
+    with _jwks_lock:
+        # Double-check inside lock to prevent thundering herd on TTL expiry
+        if _jwks_cache and (time.time() - _jwks_cached_at) < _jwks_ttl_seconds:
+            return _jwks_cache
 
-    if not isinstance(jwks_payload, dict) or not isinstance(jwks_payload.get("keys"), list):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Invalid Clerk JWKS response format.",
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                response = client.get(_clerk_jwks_url())
+                response.raise_for_status()
+                jwks_payload = response.json()
+        except HTTPException:
+            raise
+        except (httpx.HTTPError, ValueError) as exc:
+            if _jwks_cache:
+                logger.warning("auth.jwks_refresh_failed_serving_stale error=%s", str(exc))
+                return _jwks_cache
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to fetch Clerk JWKS. Please verify Clerk issuer/JWKS configuration.",
+            ) from exc
+
+        if not isinstance(jwks_payload, dict) or not isinstance(jwks_payload.get("keys"), list):
+            if _jwks_cache:
+                return _jwks_cache
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Invalid Clerk JWKS response format.",
+            )
+
+        _jwks_cache = jwks_payload
+        _jwks_cached_at = time.time()
+        logger.debug(
+            "auth.jwks_refreshed url=%s key_count=%s kids=%s",
+            _clerk_jwks_url(),
+            len(_jwks_cache.get("keys", [])),
+            [key.get("kid") for key in _jwks_cache.get("keys", [])],
         )
-
-    _jwks_cache = jwks_payload
-    _jwks_cached_at = time.time()
-    logger.debug(
-        "auth.jwks_refreshed url=%s key_count=%s kids=%s",
-        _clerk_jwks_url(),
-        len(_jwks_cache.get("keys", [])),
-        [key.get("kid") for key in _jwks_cache.get("keys", [])],
-    )
-    return _jwks_cache
+        return _jwks_cache
 
 
 def _decode_and_verify_clerk_token(token: str) -> dict:
@@ -281,7 +289,11 @@ def _fetch_clerk_user(subject: str) -> dict | None:
         logger.warning("auth.clerk_user_lookup_unexpected_payload sub=%s", subject)
         return None
 
-    _clerk_profile_cache[subject] = (time.time(), payload)
+    with _clerk_profile_lock:
+        if len(_clerk_profile_cache) >= _CLERK_PROFILE_CACHE_MAX and subject not in _clerk_profile_cache:
+            oldest_key = next(iter(_clerk_profile_cache))
+            _clerk_profile_cache.pop(oldest_key, None)
+        _clerk_profile_cache[subject] = (time.time(), payload)
     logger.info("auth.clerk_user_lookup_succeeded sub=%s", subject)
     return payload
 

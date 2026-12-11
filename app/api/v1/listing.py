@@ -1,11 +1,16 @@
 from typing import List
 from datetime import datetime
+from urllib.parse import urlparse, unquote
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+import re
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Response, status, Query
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 import math
 
 from app.config.database import get_db
+from app.core.cache import invalidate_listings_cache, public_listings_cache
 from app.repositories.listing_repo import ListingRepository
 from app.schemas.listing_schema import (
     ListingCreate,
@@ -15,10 +20,109 @@ from app.schemas.listing_schema import (
     ListingSearchParams,
 )
 from app.models.enum import CurrencyCode, ListingType, ListingStatus
-from app.api.deps import require_role
+from app.api.deps import get_current_user, require_role
 from app.models.enum import UserRole
 
 router = APIRouter()
+
+_ALLOWED_MAPS_HOSTS = {
+    "maps.app.goo.gl",
+    "goo.gl",
+    "www.google.com",
+    "google.com",
+    "maps.google.com",
+    "www.google.lk",
+    "google.lk",
+}
+
+
+class ResolveMapsLinkRequest(BaseModel):
+    url: str
+
+
+def _is_allowed_maps_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse(raw_url.strip())
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _ALLOWED_MAPS_HOSTS
+
+
+def _extract_coords_from_text(text: str) -> tuple[float, float] | None:
+    decoded = unquote(text or "")
+    patterns = [
+        r"!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)",
+        r"@(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)",
+        r"[?&](?:q|query|ll|destination)=(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)",
+        r"/search/(-?\d+(?:\.\d+)?),\s*\+?(-?\d+(?:\.\d+)?)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, decoded, re.IGNORECASE)
+        if match:
+            lat, lng = float(match.group(1)), float(match.group(2))
+            if -90 <= lat <= 90 and -180 <= lng <= 180:
+                return (round(lat, 6), round(lng, 6))
+    return None
+
+
+@router.post("/resolve-maps-link")
+def resolve_google_maps_link(
+    payload: ResolveMapsLinkRequest,
+    _user=Depends(get_current_user),
+):
+    """Safely resolve a Google Maps short or full URL to latitude & longitude."""
+    url = (payload.url or "").strip()
+    if not _is_allowed_maps_url(url):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide a valid https:// Google Maps link.",
+        )
+
+    direct = _extract_coords_from_text(url)
+    if direct:
+        return {"lat": f"{direct[0]:.6f}", "lng": f"{direct[1]:.6f}", "resolvedUrl": url}
+
+    current_url = url
+    try:
+        with httpx.Client(follow_redirects=False, timeout=6.0) as client:
+            for _ in range(5):
+                resp = client.get(
+                    current_url,
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; TravelReadyTours/1.0)"},
+                )
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        break
+                    if not _is_allowed_maps_url(location):
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Redirect target is not a valid Google Maps URL.",
+                        )
+                    current_url = location
+                    coords = _extract_coords_from_text(current_url)
+                    if coords:
+                        return {"lat": f"{coords[0]:.6f}", "lng": f"{coords[1]:.6f}", "resolvedUrl": current_url}
+                else:
+                    coords = _extract_coords_from_text(current_url) or _extract_coords_from_text(resp.text[:8000])
+                    if coords:
+                        return {"lat": f"{coords[0]:.6f}", "lng": f"{coords[1]:.6f}", "resolvedUrl": current_url}
+                    break
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not reach Google Maps to resolve this link.",
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="No coordinates found in this Google Maps link. Try copying the full URL or right-click → copy coordinates.",
+    )
 
 
 def get_listing_repository(db: Session = Depends(get_db)) -> ListingRepository:
@@ -27,7 +131,7 @@ def get_listing_repository(db: Session = Depends(get_db)) -> ListingRepository:
 
 
 @router.post("/", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse, status_code=status.HTTP_201_CREATED)
-async def create_listing(
+def create_listing(
     listing_data: ListingCreate,
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
@@ -42,6 +146,7 @@ async def create_listing(
     
     try:
         listing = listing_repo.create(listing_data)
+        invalidate_listings_cache()
         return listing
     except ValueError as e:
         raise HTTPException(
@@ -101,6 +206,7 @@ def get_listing(
 
 @router.get("/search", response_model=ListingListResponse)
 def search_listings_get(
+    response: Response,
     listing_type: ListingType | None = Query(None),
     destination_id: UUID | None = Query(None),
     location: str | None = Query(None),
@@ -118,7 +224,18 @@ def search_listings_get(
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
     """Search listings with filters (GET)"""
-    
+    cacheable = start_date is None and end_date is None
+    cache_key = (
+        f"search:{listing_type}:{destination_id}:{location}:{title}:"
+        f"{base_currency}:{adults}:{children}:{rooms}:{page}:{per_page}"
+    )
+    if cacheable:
+        cached = public_listings_cache.get(cache_key)
+        if cached is not None:
+            response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+            response.headers["X-Cache"] = "HIT"
+            return cached
+
     search_params = ListingSearchParams(
         listing_type=listing_type,
         destination_id=destination_id,
@@ -135,20 +252,25 @@ def search_listings_get(
         page=page,
         per_page=per_page
     )
-    
+
     listings, total_count = listing_repo.search(search_params)
-    
-    return ListingListResponse(
-        listings=listings,
+
+    result = ListingListResponse(
+        listings=[ListingResponse.model_validate(item) for item in listings],
         total=total_count,
         page=page,
         per_page=per_page,
         total_pages=math.ceil(total_count / per_page) if total_count > 0 else 0
     )
+    if cacheable:
+        public_listings_cache.set(cache_key, result, ttl_seconds=30.0)
+        response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+        response.headers["X-Cache"] = "MISS"
+    return result
 
 
 @router.post("/search", response_model=ListingListResponse)
-async def search_listings(
+def search_listings(
     search_params: ListingSearchParams,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -169,7 +291,7 @@ async def search_listings(
 
 
 @router.put("/{listing_id}", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse)
-async def update_listing(
+def update_listing(
     listing_id: UUID,
     listing_data: ListingUpdate,
     db: Session = Depends(get_db),
@@ -194,6 +316,7 @@ async def update_listing(
     
     try:
         updated_listing = listing_repo.update(listing_id, listing_data)
+        invalidate_listings_cache()
         return updated_listing
     except ValueError as e:
         raise HTTPException(
@@ -208,7 +331,7 @@ async def update_listing(
 
 
 @router.delete("/{listing_id}", dependencies=[Depends(require_role([UserRole.ADMIN]))], status_code=status.HTTP_204_NO_CONTENT)
-async def delete_listing(
+def delete_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -221,10 +344,11 @@ async def delete_listing(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Listing not found"
         )
+    invalidate_listings_cache()
 
 
 @router.patch("/{listing_id}/archive", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse)
-async def archive_listing(
+def archive_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -237,12 +361,12 @@ async def archive_listing(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Listing not found"
         )
-    
+    invalidate_listings_cache()
     return listing
 
 
 @router.patch("/{listing_id}/publish", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse)
-async def publish_listing(
+def publish_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -255,12 +379,12 @@ async def publish_listing(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Listing not found"
         )
-    
+    invalidate_listings_cache()
     return listing
 
 
 @router.patch("/{listing_id}/draft", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=ListingResponse)
-async def draft_listing(
+def draft_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -273,12 +397,12 @@ async def draft_listing(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Listing not found"
         )
-    
+    invalidate_listings_cache()
     return listing
 
 
 @router.get("/type/{listing_type}", response_model=List[ListingResponse])
-async def get_listings_by_type(
+def get_listings_by_type(
     listing_type: ListingType,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -290,7 +414,7 @@ async def get_listings_by_type(
 
 
 @router.get("/active", response_model=List[ListingResponse])
-async def get_active_listings(
+def get_active_listings(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
@@ -300,8 +424,8 @@ async def get_active_listings(
     return listings
 
 
-@router.get("/inactive", response_model=List[ListingResponse])
-async def get_inactive_listings(
+@router.get("/inactive", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=List[ListingResponse])
+def get_inactive_listings(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
@@ -312,7 +436,7 @@ async def get_inactive_listings(
 
 
 @router.get("/city/{city}", response_model=List[ListingResponse])
-async def get_listings_by_city(
+def get_listings_by_city(
     city: str,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -324,7 +448,7 @@ async def get_listings_by_city(
 
 
 @router.get("/district/{district}", response_model=List[ListingResponse])
-async def get_listings_by_district(
+def get_listings_by_district(
     district: str,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -336,7 +460,7 @@ async def get_listings_by_district(
 
 
 @router.get("/currency/{currency}", response_model=List[ListingResponse])
-async def get_listings_by_currency(
+def get_listings_by_currency(
     currency: CurrencyCode,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
@@ -348,7 +472,7 @@ async def get_listings_by_currency(
 
 
 @router.get("/location/search", response_model=List[ListingResponse])
-async def search_listings_by_location(
+def search_listings_by_location(
     latitude: float = Query(..., description="Latitude coordinate"),
     longitude: float = Query(..., description="Longitude coordinate"),
     radius_km: float = Query(10.0, ge=0.1, le=100.0, description="Search radius in kilometers"),
@@ -361,8 +485,8 @@ async def search_listings_by_location(
     return listings
 
 
-@router.get("/stats/overview")
-async def get_listing_stats(
+@router.get("/stats/overview", dependencies=[Depends(require_role([UserRole.ADMIN]))])
+def get_listing_stats(
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
@@ -384,12 +508,19 @@ async def get_listing_stats(
 
 
 @router.get("/slug/{slug}", response_model=ListingResponse)
-async def get_listing_by_slug(
+def get_listing_by_slug(
     slug: str,
+    response: Response,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
     """Get listing by slug"""
+    cache_key = f"listing:slug:{slug}"
+    cached = public_listings_cache.get(cache_key)
+    if cached is not None:
+        response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+        response.headers["X-Cache"] = "HIT"
+        return cached
 
     listing = listing_repo.get_by_slug(slug)
     if not listing or listing.status != ListingStatus.PUBLISHED or listing.is_active is not True:
@@ -398,16 +529,27 @@ async def get_listing_by_slug(
             detail="Listing not found"
         )
 
-    return listing
+    result = ListingResponse.model_validate(listing)
+    public_listings_cache.set(cache_key, result, ttl_seconds=30.0)
+    response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+    response.headers["X-Cache"] = "MISS"
+    return result
 
 
 @router.get("/{listing_id}", response_model=ListingResponse)
-async def get_listing(
+def get_listing(
     listing_id: UUID,
+    response: Response,
     db: Session = Depends(get_db),
     listing_repo: ListingRepository = Depends(get_listing_repository)
 ):
     """Get published public listing by ID"""
+    cache_key = f"listing:id:{listing_id}"
+    cached = public_listings_cache.get(cache_key)
+    if cached is not None:
+        response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+        response.headers["X-Cache"] = "HIT"
+        return cached
 
     listing = listing_repo.get_by_id(listing_id)
     if not listing or listing.status != ListingStatus.PUBLISHED or listing.is_active is not True:
@@ -416,4 +558,8 @@ async def get_listing(
             detail="Listing not found"
         )
 
-    return listing
+    result = ListingResponse.model_validate(listing)
+    public_listings_cache.set(cache_key, result, ttl_seconds=30.0)
+    response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=30"
+    response.headers["X-Cache"] = "MISS"
+    return result

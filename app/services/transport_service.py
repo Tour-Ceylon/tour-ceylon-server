@@ -14,6 +14,7 @@ from app.models.vehicleCategory import VehicleCategory
 from app.models.transportBooking import TransportBooking
 from app.integrations.geoapify import geoapify_routing_service
 from app.integrations.google_maps import google_maps_service
+from app.integrations.here_routing import here_routing_service
 from app.integrations.local_distance import estimate_distance_matrix
 from app.schemas.transport_schema import (
     TransportEstimateRequest,
@@ -46,7 +47,7 @@ class TransportService:
             request.destination_lng,
         )
 
-        # 1. Get distance and duration from the cheapest hosted routing provider first.
+        # 1. Get distance and duration: cache -> Google Maps -> HERE Routing -> Geoapify -> local estimate.
         distance_info = None
         if origin_coordinates and destination_coordinates:
             distance_info = self._get_cached_route(
@@ -57,10 +58,21 @@ class TransportService:
             )
 
             if not distance_info:
+                distance_info = await google_maps_service.get_route_by_coordinates(
+                    origin_coordinates,
+                    destination_coordinates,
+                )
+            if not distance_info:
+                distance_info = await here_routing_service.get_route_by_coordinates(
+                    origin_coordinates,
+                    destination_coordinates,
+                )
+            if not distance_info:
                 distance_info = await geoapify_routing_service.get_route_by_coordinates(
                     origin_coordinates,
                     destination_coordinates,
                 )
+            if distance_info:
                 self._cache_route(
                     request.pickup_location,
                     request.destination_location,
@@ -70,21 +82,27 @@ class TransportService:
                 )
 
         if not distance_info:
-            distance_info = await geoapify_routing_service.get_distance_matrix(
-                request.pickup_location,
-                request.destination_location
-            )
-
-        if not distance_info and os.getenv("GOOGLE_MAPS_FALLBACK", "").lower() == "true":
             distance_info = await google_maps_service.get_distance_matrix(
                 request.pickup_location,
-                request.destination_location
+                request.destination_location,
+            )
+
+        if not distance_info:
+            distance_info = await here_routing_service.get_distance_matrix(
+                request.pickup_location,
+                request.destination_location,
+            )
+
+        if not distance_info:
+            distance_info = await geoapify_routing_service.get_distance_matrix(
+                request.pickup_location,
+                request.destination_location,
             )
 
         if not distance_info:
             distance_info = estimate_distance_matrix(
                 request.pickup_location,
-                request.destination_location
+                request.destination_location,
             )
         
         if not distance_info:
@@ -347,9 +365,44 @@ class TransportService:
                     status_code=409,
                     detail=f"Cannot transition transport booking status from {curr_status} to {target_status}."
                 )
+
+            paid_notice = None
+            if target_status == "confirmed" and curr_status == "pending":
+                from app.payments import service as payment_service
+                from app.payments.constants import TargetType
+                from app.payments.errors import PaymentError
+
+                try:
+                    paid_notice = payment_service.capture_for_target(
+                        self.db, TargetType.TRANSPORT_BOOKING.value, db_booking.id
+                    )
+                except PaymentError as exc:
+                    raise HTTPException(status_code=502, detail=exc.detail)
+
             db_booking.booking_status = target_status
             self.db.commit()
             self.db.refresh(db_booking)
+
+            if paid_notice is not None:
+                from app.payments import notifications as payment_notifications
+
+                payment_notifications.send_paid_notice(paid_notice)
+            elif target_status == "cancelled":
+                try:
+                    from app.payments import notifications as payment_notifications
+                    from app.payments import service as payment_service
+                    from app.payments.constants import TargetType, VoidReason
+
+                    release_notice = payment_service.refund_for_target(
+                        self.db,
+                        TargetType.TRANSPORT_BOOKING.value,
+                        db_booking.id,
+                        reason=VoidReason.CANCELLED,
+                    )
+                    if release_notice is not None:
+                        payment_notifications.send_release_notice(release_notice)
+                except Exception:
+                    pass
         return db_booking
 
     def update_booking_notes(self, booking_id: UUID, notes: str) -> Optional[TransportBooking]:

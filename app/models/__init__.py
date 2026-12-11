@@ -98,4 +98,10 @@ __all__ = [
 ]
 
 from app.models.listingBlock import ListingBlock
+from app.models.vendor_finance import (
+    VendorBankAccount,
+    VendorCommissionSettlement,
+    VendorLedgerEntry,
+    VendorPayout,
+)
 from app.payments.models import Payment, PaymentEvent  # noqa: F401

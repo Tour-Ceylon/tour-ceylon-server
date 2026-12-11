@@ -15,7 +15,7 @@ class AdminSettings(Base):
     __tablename__ = "AdminSettings"
 
     id = Column(Integer, primary_key=True, autoincrement=True, index=True)
-    site_name = Column(String, nullable=False, default="Tour Ceylon")
+    site_name = Column(String, nullable=False, default="Travel Ready Tours")
     contact_email = Column(String, nullable=False, default="support@tourceylon.com")
     default_currency = Column(String, nullable=False, default="LKR")
     # UI-11: the platform fee shown in booking details. Was hardcoded as 15% in the portal.

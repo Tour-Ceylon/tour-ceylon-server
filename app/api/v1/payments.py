@@ -32,18 +32,17 @@ class TransactionResponse(BaseModel):
 
 
 @router.post("/webhook/{provider}")
-async def handle_payment_webhook(
+def handle_payment_webhook(
     provider: str,
-    request: Request,
-    db: Session = Depends(get_db),
-    x_signature: Optional[str] = Header(None, alias="X-Signature"),
 ):
     """
-    Gateway webhook receiver with idempotency protection and signature support (SRV-PAY-02).
+    Legacy unsigned webhook endpoint disabled for security.
+    Live PayHere webhooks are verified at POST /api/v1/payments/webhooks/payhere.
     """
-    payload = await request.json()
-    service = PaymentService(db)
-    return service.handle_webhook_event(provider, payload, signature=x_signature)
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Legacy webhook endpoint disabled. Use /api/v1/payments/webhooks/payhere.",
+    )
 
 
 @router.post("/refund")

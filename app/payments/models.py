@@ -46,6 +46,22 @@ class Payment(Base):
     status = Column(String(20), nullable=False, default=PaymentStatus.INITIATED.value, index=True)
     provider_payment_id = Column(String(128), nullable=True)
 
+    # Hold on Card: "charge" takes the money at checkout, "hold" authorises first and captures on confirmation.
+    payment_mode = Column(String(16), nullable=False, default="charge", server_default="charge")
+    # Client-supplied Idempotency-Key header: guarantees retries never create duplicate payments.
+    idempotency_key = Column(String(128), nullable=True, unique=True, index=True)
+    authorization_token = Column(String(128), nullable=True)
+    authorized_at = Column(DateTime(timezone=True), nullable=True)
+    # When the vendor/team must have answered; a still-held payment is released after this.
+    hold_expires_at = Column(DateTime(timezone=True), nullable=True)
+    captured_at = Column(DateTime(timezone=True), nullable=True)
+    voided_at = Column(DateTime(timezone=True), nullable=True)
+    void_reason = Column(String(16), nullable=True)
+    # Post-capture cancellation refunds (100% if >= 24h before start, 50% if < 24h).
+    refunded_amount = Column(Numeric(12, 2), nullable=True)
+    refunded_at = Column(DateTime(timezone=True), nullable=True)
+    refund_reason = Column(String(64), nullable=True)
+
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     updated_at = Column(
         DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow

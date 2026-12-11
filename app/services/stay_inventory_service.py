@@ -575,21 +575,60 @@ class StayInventoryService:
         parent = stay_booking.booking
 
         response.reference = metadata.get("inquiry_reference") or (parent.booking_reference if parent else None)
-        if inquiry is not None:
+
+        # Calculate stay room subtotal over nights
+        room_subtotal = Decimal("0")
+        if stay_booking.rooms:
+            room_subtotal = sum(
+                (Decimal(str(r.nightly_rate or 0)) * Decimal(str(max(1, (r.check_out_date - r.check_in_date).days))))
+                for r in stay_booking.rooms
+            )
+
+        date_changes = list(metadata.get("date_changes") or [])
+        dates_were_changed = len(date_changes) > 0
+
+        if dates_were_changed and room_subtotal > 0:
+            # Rescheduled booking: re-derive amount from current room allocations and dates + 12% tax
+            response.total_amount = (room_subtotal * Decimal("1.12")).quantize(Decimal("0.01"))
+            if inquiry is not None:
+                response.currency = getattr(inquiry.currency, "value", str(inquiry.currency))
+                response.number_of_guests = inquiry.number_of_travelers
+                response.nationality = inquiry.nationality
+            elif parent is not None:
+                response.currency = getattr(parent.currency, "value", str(parent.currency))
+        elif inquiry is not None:
             property_record = stay_booking.property or self.get_property(stay_booking.property_id)
-            item_total = Decimal("0")
-            matched = False
-            for item in inquiry.cart_items or []:
-                if property_record is not None and self._item_matches_property(item, property_record):
-                    item_total += Decimal(str(item.get("price") or 0))
+            cart_items = inquiry.cart_items or []
+
+            # If inquiry only contains this stay, use the full inquiry total directly
+            if len(cart_items) <= 1:
+                response.total_amount = inquiry.total or inquiry.subtotal
+            else:
+                nights = max(1, (stay_booking.check_out_date - stay_booking.check_in_date).days)
+                matched_subtotal = Decimal("0")
+                matched = False
+                for item in cart_items:
+                    if property_record is not None and self._item_matches_property(item, property_record):
+                        nightly_price = Decimal(str(item.get("price") or 0))
+                        matched_subtotal += nightly_price * Decimal(str(nights))
+                        matched = True
+                if not matched and room_subtotal > 0:
+                    matched_subtotal = room_subtotal
                     matched = True
-            response.total_amount = item_total if matched else inquiry.total
+
+                if matched:
+                    response.total_amount = (matched_subtotal * Decimal("1.12")).quantize(Decimal("0.01"))
+                else:
+                    response.total_amount = inquiry.total or inquiry.subtotal
+
             response.currency = getattr(inquiry.currency, "value", str(inquiry.currency))
             response.number_of_guests = inquiry.number_of_travelers
             response.nationality = inquiry.nationality
         elif parent is not None:
             response.total_amount = parent.total_amount
             response.currency = getattr(parent.currency, "value", str(parent.currency))
+        elif room_subtotal > 0:
+            response.total_amount = (room_subtotal * Decimal("1.12")).quantize(Decimal("0.01"))
 
         rooms_by_type: dict[UUID, dict] = {}
         for room in stay_booking.rooms:
@@ -947,7 +986,8 @@ class StayInventoryService:
                         "updated_at": now_dt,
                     },
                 )
-                self.db.execute(stmt)
+                with self.db.begin_nested():
+                    self.db.execute(stmt)
             except Exception:
                 for val in values_to_upsert:
                     entry = StayRoomTypeCalendar(**val)

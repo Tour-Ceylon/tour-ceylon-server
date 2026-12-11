@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     # ---------------------------------------------------
     # APP CONFIG
     # ---------------------------------------------------
-    APP_NAME: str = "Tour Ceylon API"
+    APP_NAME: str = "Travel Ready Tours API"
     ENV: str = "development"  # development | staging | production
     DEBUG: bool = True
 
@@ -79,11 +79,21 @@ class Settings(BaseSettings):
     PAYHERE_MODE: str = "sandbox"  # sandbox | live
     PAYHERE_MERCHANT_ID: Optional[str] = None
     PAYHERE_MERCHANT_SECRET: Optional[str] = None
+    PAYHERE_APP_ID: Optional[str] = None
+    PAYHERE_APP_SECRET: Optional[str] = None
     PUBLIC_API_URL: Optional[str] = None  # public https base URL of this server (notify_url)
     CLIENT_RETURN_URL: Optional[str] = None
     CLIENT_CANCEL_URL: Optional[str] = None
     # How long the emailed "pay for your stay" link works, in hours
     PAYMENT_LINK_TTL_HOURS: int = 72
+
+    # Hold on Card: authorise at checkout, capture when the vendor/team confirms, void if they reject.
+    # Needs "Hold on Card" enabled on the PayHere merchant account.
+    PAYMENT_HOLD_ENABLED: bool = False
+    # How long a vendor/team has to answer before the hold is released (PayHere keeps a hold for 7 days).
+    PAYMENT_HOLD_SLA_HOURS: int = 48
+    # Shared secret for the scheduler (e.g. Vercel Cron) that calls POST /payments/holds/release.
+    CRON_SECRET: Optional[str] = None
 
     # ---------------------------------------------------
     # EMAIL / NOTIFICATIONS
@@ -132,10 +142,16 @@ class Settings(BaseSettings):
         dev_origins = [
             "http://localhost:5173",
             "http://127.0.0.1:5173",
+            "http://localhost:5174",
+            "http://127.0.0.1:5174",
+            "http://localhost:5175",
+            "http://127.0.0.1:5175",
             "http://localhost:3000",
             "http://127.0.0.1:3000",
             "http://localhost:3001",
             "http://127.0.0.1:3001",
+            "http://localhost:3002",
+            "http://127.0.0.1:3002",
             "http://localhost:8000",
             "http://127.0.0.1:8000",
         ]

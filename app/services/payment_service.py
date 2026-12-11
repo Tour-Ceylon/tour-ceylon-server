@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional, List, Dict, Any
 from uuid import UUID
@@ -39,7 +39,7 @@ class PaymentService:
             currency=currency,
             status=status,
             external_reference=external_reference,
-            created_at=datetime.utcnow(),
+            created_at=datetime.now(timezone.utc),
         )
         self.db.add(tx)
         self.db.commit()
@@ -89,7 +89,7 @@ class PaymentService:
             new_status=BookingStatus.CANCELLED,
             changed_by_type=ChangedByType.ADMIN if admin_user_id else ChangedByType.SYSTEM,
             changed_by_user_id=admin_user_id,
-            changed_at=datetime.utcnow(),
+            changed_at=datetime.now(timezone.utc),
         )
         self.db.add(hist)
 
@@ -100,8 +100,8 @@ class PaymentService:
             amount=refund_amount,
             currency=booking.currency,
             status=PaymentTransactionStatus.REFUNDED,
-            external_reference=f"REFUND-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}-{reason or 'admin_override'}",
-            created_at=datetime.utcnow(),
+            external_reference=f"REFUND-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{reason or 'admin_override'}",
+            created_at=datetime.now(timezone.utc),
         )
         self.db.add(tx)
         self.db.commit()
@@ -158,7 +158,7 @@ class PaymentService:
                 new_status=BookingStatus.CONFIRMED,
                 changed_by_type=ChangedByType.SYSTEM,
                 changed_by_user_id=None,
-                changed_at=datetime.utcnow(),
+                changed_at=datetime.now(timezone.utc),
             )
             self.db.add(hist)
 
@@ -176,7 +176,7 @@ class PaymentService:
             currency=booking.currency,
             status=tx_status,
             external_reference=str(external_ref),
-            created_at=datetime.utcnow(),
+            created_at=datetime.now(timezone.utc),
         )
         self.db.add(tx)
         self.db.commit()

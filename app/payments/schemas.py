@@ -47,7 +47,7 @@ class PayLinkSummary(BaseModel):
     reference: str
     customer_name: str
     customer_email: str
-    state: Literal["ready", "paid", "cancelled", "not_approved", "unavailable"]
+    state: Literal["ready", "paid", "held", "cancelled", "not_approved", "unavailable"]
     message: Optional[str] = None
     amount: Optional[Decimal] = None
     currency: Optional[str] = None
@@ -62,6 +62,17 @@ class PaymentStatusResponse(BaseModel):
     status: str
     amount: Decimal
     currency: str
+    # Hold on Card: "hold" payments are reserved first and charged on confirmation.
+    payment_mode: str = "charge"
+    hold_expires_at: Optional[datetime] = None
+    void_reason: Optional[str] = None
+    refunded_amount: Optional[Decimal] = None
+    refund_reason: Optional[str] = None
+
+
+class HoldReleaseResult(BaseModel):
+    released: int
+    references: List[str] = []
 
 
 class AdminPaymentItem(BaseModel):

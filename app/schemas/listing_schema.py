@@ -215,6 +215,7 @@ class SafariDetailBase(BaseModel):
     accessibility_info: str | None = None
     best_season: str | None = None
     wildlife_highlights: list[str] = Field(default_factory=list)
+    extra_details: dict | None = None
 
     @field_validator(
         "included_items",
@@ -253,6 +254,7 @@ class SafariDetailUpdate(BaseModel):
     accessibility_info: str | None = None
     best_season: str | None = None
     wildlife_highlights: list[str] | None = None
+    extra_details: dict | None = None
 
 
 class SafariDetailResponse(SafariDetailBase):
@@ -282,6 +284,7 @@ class ActivityDetailBase(BaseModel):
     accessibility_info: str | None = None
     highlights: list[str] = Field(default_factory=list)
     availability_notes: str | None = None
+    extra_details: dict | None = None
 
     @field_validator(
         "included_items",
@@ -319,6 +322,7 @@ class ActivityDetailUpdate(BaseModel):
     accessibility_info: str | None = None
     highlights: list[str] | None = None
     availability_notes: str | None = None
+    extra_details: dict | None = None
 
 
 class ActivityDetailResponse(ActivityDetailBase):

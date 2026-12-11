@@ -26,4 +26,4 @@ stripe==7.7.0
 cloudinary==1.36.0
 
 # File handling
-python-multipart==0.0.6
+python-multipart==0.0.20

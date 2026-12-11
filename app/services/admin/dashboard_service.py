@@ -108,6 +108,50 @@ class AdminDashboardService:
             for destination in self.destinations.get_all_active()
         ]
 
+    def create_destination(self, payload: dict) -> dict:
+        from app.api.errors import AdminAPIError
+
+        name = str(payload.get("name", "")).strip()
+        if len(name) < 2:
+            raise AdminAPIError(
+                status_code=400,
+                code="INVALID_DESTINATION",
+                message="Destination name must be at least 2 characters.",
+            )
+
+        existing = self.destinations.get_by_name_ci(name)
+        if existing is not None:
+            if existing.is_active:
+                raise AdminAPIError(
+                    status_code=409,
+                    code="DESTINATION_EXISTS",
+                    message=f"Destination '{existing.name}' already exists.",
+                )
+            destination = self.destinations.reactivate(
+                existing,
+                name=name,
+                destination_type=payload["destination_type"],
+                latitude=payload.get("latitude"),
+                longitude=payload.get("longitude"),
+            )
+        else:
+            destination = self.destinations.create(
+                name=name,
+                destination_type=payload["destination_type"],
+                latitude=payload.get("latitude"),
+                longitude=payload.get("longitude"),
+            )
+
+        return {
+            "id": destination.id,
+            "name": destination.name,
+            "destination_type": destination.destination_type,
+            "latitude": destination.latitude,
+            "longitude": destination.longitude,
+            "city": None,
+            "district": None,
+        }
+
     def create_package(self, payload: dict) -> dict:
         self._validate_addon_ids(payload.get("addOns", []))
         package = self.packages.create(self._package_model_data(payload))
@@ -151,6 +195,23 @@ class AdminDashboardService:
 
     def create_listing(self, category: str, payload: dict, current_user=None) -> dict:
         category = self._validate_category(category)
+        if current_user and getattr(current_user.role, 'value', current_user.role) == UserRole.VENDOR.value:
+            if category == "tour":
+                raise AdminAPIError(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    message="Tour packages are managed by the Travel Ready Tours admin team only.",
+                )
+            if getattr(current_user, "vendor_status", None) != "approved":
+                raise AdminAPIError(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    message="Your vendor account must be approved before creating listings.",
+                )
+            approved = [str(c).strip().lower() for c in (getattr(current_user, "approved_categories", None) or [])]
+            if approved and category not in approved:
+                raise AdminAPIError(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    message=f"Your vendor account is not approved for '{category}' listings.",
+                )
         model_data = self._listing_model_data(category, payload)
         if current_user and getattr(current_user.role, 'value', current_user.role) == UserRole.VENDOR.value:
             model_data['vendor_id'] = current_user.id
@@ -659,6 +720,7 @@ class AdminDashboardService:
             "accessibility_info": detail.accessibility_info,
             "best_season": detail.best_season,
             "wildlife_highlights": detail.wildlife_highlights or [],
+            "extra_details": detail.extra_details or {},
         }
 
     def _build_transfer_detail(self, listing: Listing) -> dict | None:
@@ -712,6 +774,7 @@ class AdminDashboardService:
             "accessibility_info": detail.accessibility_info,
             "highlights": detail.highlights or [],
             "availability_notes": detail.availability_notes,
+            "extra_details": detail.extra_details or {},
         }
 
     def _not_found(self, message: str) -> AdminAPIError:

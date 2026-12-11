@@ -1,7 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.api.deps import get_current_user
 from app.config.database import get_db
+from app.models.user import User
 from app.schemas.stay_schema import (
     StayAvailabilitySearchRequest,
     StayAvailabilitySearchResponse,
@@ -54,6 +56,7 @@ def search_stay_availability(
 @router.post("/bookings", response_model=StayBookingResponse, response_model_by_alias=True, status_code=status.HTTP_201_CREATED)
 def create_stay_booking(
     payload: StayBookingCreate,
+    current_user: User = Depends(get_current_user),
     service: StayInventoryService = Depends(get_stay_inventory_service),
 ):
     try:

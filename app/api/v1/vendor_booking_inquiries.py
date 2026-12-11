@@ -244,18 +244,18 @@ def update_vendor_inquiry_status(
 
     st_val = getattr(inq.status, "value", str(inq.status)).lower()
 
-    # The first time a request is approved the guest is emailed (a stay gets a secure pay link).
+    # The first time a request is approved, email the guest in the background so PATCH /status returns fast.
     if target in (InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING) and not was_approved:
-        try:
-            notify_inquiry_approved(db, inq)
-            logger.info(f"Dispatched confirmation email for inquiry {inq.reference}")
-        except Exception as ex:
-            logger.error(f"Error sending email for inquiry {inq.reference}: {ex}")
+        from app.services.inquiry_approval import notify_inquiry_approved_async
+        notify_inquiry_approved_async(inq.id)
+
+    latest_pay_status = service._latest_payment_status(inq.id)
 
     return {
         "id": str(inq.id),
         "reference": inq.reference,
         "status": st_val,
+        "paymentStatus": latest_pay_status,
         "firstName": inq.first_name,
         "lastName": inq.last_name,
         "email": inq.email,
@@ -337,3 +337,58 @@ def save_internal_notes(
     db.commit()
     db.refresh(inq)
     return _notes_response(inq)
+
+
+@router.post("/{inquiry_id}/collect-onsite", response_model=Dict[str, Any])
+def collect_onsite_payment(
+    inquiry_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Mark a confirmed Pay-at-Property booking as Paid On Site and record -15% commission on the vendor ledger."""
+    from app.services import vendor_finance_service
+
+    inq = db.query(BookingInquiry).filter(BookingInquiry.id == inquiry_id).first()
+    if not inq:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking inquiry not found")
+    ensure_can_manage_inquiry(db, inq, current_user)
+
+    entries = vendor_finance_service.record_onsite_collection(db, inq)
+    return {
+        "id": str(inq.id),
+        "reference": inq.reference,
+        "paymentStatus": "paid",
+        "commissionEntriesRecorded": len(entries),
+        "commissionAmount": float(sum(abs(e.amount) for e in entries)),
+        "currency": str(getattr(inq.currency, "value", inq.currency) or "USD").upper(),
+    }
+
+
+@router.post("/{inquiry_id}/no-show", response_model=Dict[str, Any])
+def mark_booking_no_show(
+    inquiry_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Mark a confirmed Pay-at-Property booking as Guest No-Show (cancels booking, 0% commission owed)."""
+    inq = db.query(BookingInquiry).filter(BookingInquiry.id == inquiry_id).first()
+    if not inq:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking inquiry not found")
+    ensure_can_manage_inquiry(db, inq, current_user)
+
+    pm_val = str(getattr(inq.payment_method, "value", inq.payment_method) or "").lower()
+    if pm_val == "online":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Online paid bookings cannot be marked as unpaid no-show. Use Cancel instead.",
+        )
+
+    service = BookingInquiryService(db)
+    service.transition_status(inq, InquiryStatus.CANCELLED)
+    db.refresh(inq)
+    return {
+        "id": str(inq.id),
+        "reference": inq.reference,
+        "status": getattr(inq.status, "value", str(inq.status)).lower(),
+        "message": "Booking marked as No-Show (0% commission charged).",
+    }

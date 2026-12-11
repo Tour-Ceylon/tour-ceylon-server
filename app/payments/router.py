@@ -1,21 +1,29 @@
+import hmac
 import logging
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 
-from app.api.deps import _decode_and_verify_clerk_token, _resolve_local_user, bearer_scheme
+from app.api.deps import _decode_and_verify_clerk_token, _resolve_local_user, bearer_scheme, require_role
 from app.config.database import get_db
 from app.core.rate_limit import enforce_payment_link_rate_limit, enforce_payment_notify_rate_limit
 from app.integrations.email_provider import email_provider
+from app.models.enum import UserRole
 from app.models.user import User
-from app.payments import service
+from app.payments import notifications, service
 from app.payments.base import PaymentProviderError
 from app.payments.registry import get_provider
 from app.payments.repository import PaymentRepository
-from app.payments.schemas import CheckoutBody, CheckoutResponse, PayLinkSummary, PaymentStatusResponse
+from app.payments.schemas import (
+    CheckoutBody,
+    CheckoutResponse,
+    HoldReleaseResult,
+    PayLinkSummary,
+    PaymentStatusResponse,
+)
 
 logger = logging.getLogger("app.payments")
 
@@ -48,6 +56,7 @@ def create_checkout(
     body: CheckoutBody,
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_optional_user),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
     try:
         payment, instructions = service.initiate_checkout(
@@ -58,6 +67,7 @@ def create_checkout(
             booking_reference=body.booking_reference,
             customer_email=body.customer_email,
             expected_amount=body.expected_amount,
+            idempotency_key=idempotency_key,
         )
     except service.PaymentError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
@@ -84,11 +94,16 @@ def get_pay_link(token: str, request: Request, db: Session = Depends(get_db)):
 
 
 @router.post("/pay-link/{token}/checkout", response_model=CheckoutResponse)
-def checkout_from_pay_link(token: str, request: Request, db: Session = Depends(get_db)):
+def checkout_from_pay_link(
+    token: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
     """Public: start the PayHere payment for an approved stay request."""
     enforce_payment_link_rate_limit(_client_ip(request))
     try:
-        payment, instructions = service.initiate_link_checkout(db, token)
+        payment, instructions = service.initiate_link_checkout(db, token, idempotency_key=idempotency_key)
     except service.PaymentError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
@@ -105,13 +120,23 @@ def checkout_from_pay_link(token: str, request: Request, db: Session = Depends(g
 
 def _send_payment_received_task(notice) -> None:
     try:
+        if getattr(notice, "event", "paid") == "held":
+            email_provider.send_payment_held(notice)
+            return
         if notice.kind == "booking_inquiry":
             email_provider.send_inquiry_payment_received(notice)
             email_provider.send_inquiry_payment_team_alert(notice)
         else:
             email_provider.send_transport_payment_received(notice)
     except Exception:  # an email problem must never affect the webhook
-        logger.exception("Payment received email failed for %s", notice.booking_reference)
+        logger.exception("Payment email failed for %s", notice.booking_reference)
+
+
+def send_release_email_task(notice) -> None:
+    try:
+        email_provider.send_payment_released(notice)
+    except Exception:
+        logger.exception("Hold-released email failed for %s", notice.booking_reference)
 
 
 @router.post("/payhere/notify", response_class=PlainTextResponse)
@@ -133,7 +158,33 @@ async def payhere_notify(
     result = service.handle_notification(db, raw_body, dict(request.headers))
     if result.paid_notice is not None:
         background_tasks.add_task(_send_payment_received_task, result.paid_notice)
+    if result.release_notice is not None:
+        background_tasks.add_task(send_release_email_task, result.release_notice)
     return PlainTextResponse(result.message, status_code=result.http_status)
+
+
+@router.post("/holds/release", response_model=HoldReleaseResult)
+def release_stale_holds(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user),
+):
+    """Release card holds nobody answered in time (and holds on cancelled bookings).
+
+    Called on a schedule with `Authorization: Bearer <CRON_SECRET>` (what Vercel Cron sends), or by an admin.
+    """
+    from app.config.settings import settings
+
+    supplied = (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+    cron_ok = bool(settings.CRON_SECRET) and hmac.compare_digest(supplied, settings.CRON_SECRET)
+    admin_ok = user is not None and str(getattr(user.role, "value", user.role)).upper() == "ADMIN"
+    if not (cron_ok or admin_ok):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authorised")
+
+    notices = service.release_stale_holds(db)
+    for notice in notices:
+        send_release_email_task(notice)
+    return HoldReleaseResult(released=len(notices), references=[n.booking_reference for n in notices])
 
 
 @router.get("/{payment_id}/status", response_model=PaymentStatusResponse)
@@ -152,4 +203,21 @@ def get_payment_status(
         status=payment.status,
         amount=payment.amount,
         currency=payment.currency,
+        payment_mode=payment.payment_mode or "charge",
+        hold_expires_at=payment.hold_expires_at,
+        void_reason=payment.void_reason,
+        refunded_amount=payment.refunded_amount,
+        refund_reason=payment.refund_reason,
     )
+
+
+@router.post("/admin/release-stale-holds")
+def sweep_stale_holds(
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_role([UserRole.ADMIN])),
+):
+    """Void any authorized card holds past their 48h SLA or whose booking was cancelled."""
+    notices = service.release_stale_holds(db)
+    for notice in notices:
+        notifications.send_release_notice(notice)
+    return {"released_count": len(notices)}

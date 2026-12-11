@@ -18,7 +18,7 @@ def get_transfer_repository(db: Session = Depends(get_db)) -> TransferRepository
 
 
 @router.post("/", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=TransferResponse, status_code=status.HTTP_201_CREATED)
-async def create_transfer(
+def create_transfer(
     transfer_data: TransferCreate,
     transfer_repo: TransferRepository = Depends(get_transfer_repository)
 ):
@@ -34,7 +34,7 @@ async def create_transfer(
 
 
 @router.get("/listing/{listing_id}", response_model=TransferResponse)
-async def get_transfer_by_listing(
+def get_transfer_by_listing(
     listing_id: UUID,
     transfer_repo: TransferRepository = Depends(get_transfer_repository)
 ):

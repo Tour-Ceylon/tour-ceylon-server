@@ -31,6 +31,11 @@ def validate_payment_config() -> None:
             raise RuntimeError(f"PAYMENT_PROVIDER=payhere requires {', '.join(missing)}")
         if settings.PAYHERE_MODE not in ("sandbox", "live"):
             raise RuntimeError("PAYHERE_MODE must be 'sandbox' or 'live'")
+        if settings.PAYMENT_HOLD_ENABLED and not (settings.PAYHERE_APP_ID and settings.PAYHERE_APP_SECRET):
+            raise RuntimeError(
+                "PAYMENT_HOLD_ENABLED=true requires PAYHERE_APP_ID and PAYHERE_APP_SECRET "
+                "(capture and release use the PayHere Merchant API)"
+            )
 
 
 def get_provider():
@@ -48,6 +53,8 @@ def get_provider():
             merchant_id=settings.PAYHERE_MERCHANT_ID,
             merchant_secret=settings.PAYHERE_MERCHANT_SECRET,
             mode=settings.PAYHERE_MODE,
+            app_id=settings.PAYHERE_APP_ID,
+            app_secret=settings.PAYHERE_APP_SECRET,
         )
 
     raise PaymentProviderError(f"Unsupported PAYMENT_PROVIDER '{provider}'")
