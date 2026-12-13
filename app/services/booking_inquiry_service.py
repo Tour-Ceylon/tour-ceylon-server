@@ -322,8 +322,28 @@ class BookingInquiryService:
 
     # ---- Customer-facing (FLOW-2, FLOW-6, FLOW-7) ----
 
+    @staticmethod
+    def is_unpaid_online_checkout(inquiry: BookingInquiry, payment_status: Optional[str]) -> bool:
+        """Booking.com/Agoda standard: an online checkout whose card payment was never completed
+        (guest closed PayHere or card failed) is an internal temporary lock, not a real booking.
+        """
+        if inquiry.payment_method != PaymentMethod.ONLINE:
+            return False
+        if inquiry.status != InquiryStatus.PENDING_CONTACT:
+            return False
+        pay = (payment_status or "").strip().lower()
+        return pay not in {"succeeded", "authorized"}
+
     def list_inquiries_for_email(self, email: str) -> list[BookingInquiryDetailed]:
-        return [self._convert_to_detailed_response(i) for i in self.repository.get_by_email(email)]
+        inquiries = self.repository.get_by_email(email)
+        if not inquiries:
+            return []
+        pay_map = self.latest_payment_statuses([i.id for i in inquiries])
+        visible = [
+            i for i in inquiries
+            if not self.is_unpaid_online_checkout(i, pay_map.get(i.id))
+        ]
+        return [self._convert_to_detailed_response(i) for i in visible]
 
     def get_public_view(self, reference: str) -> Optional[BookingInquiryPublicView]:
         db_inquiry = self.repository.get_by_reference(reference)
@@ -673,7 +693,7 @@ class BookingInquiryService:
             payment_status=self._latest_payment_status(db_inquiry.id),
         )
 
-    def _auto_provision_stay_bookings(self, db_inquiry: BookingInquiry, confirm: bool = False) -> None:
+    def _auto_provision_stay_bookings(self, db_inquiry: BookingInquiry, confirm: bool = False, *, commit: bool = True) -> None:
         """
         Auto-allocate room units and create StayBooking + StayBookingRoom records
         when a client places a stay booking inquiry.
@@ -835,11 +855,16 @@ class BookingInquiryService:
                             existing_sb.status = StayBookingStatus.CONFIRMED
                             if existing_sb.booking and existing_sb.booking.status == BookingStatus.PENDING:
                                 existing_sb.booking.status = BookingStatus.CONFIRMED
-                            self.db.commit()
+                            if existing_sb.booking_id and not db_inquiry.booking_id:
+                                db_inquiry.booking_id = existing_sb.booking_id
+                            self.db.flush()
+                            if commit:
+                                self.db.commit()
                         continue
 
                     target_booking_status = BookingStatus.CONFIRMED if confirm else BookingStatus.PENDING
                     target_stay_status = StayBookingStatus.CONFIRMED if confirm else StayBookingStatus.PENDING
+                    initial_pay_status = PaymentTransactionStatus.PENDING
 
                     parent_booking = self.db.query(Booking).filter(
                         Booking.booking_reference == db_inquiry.reference
@@ -851,11 +876,15 @@ class BookingInquiryService:
                             status=target_booking_status,
                             total_amount=Decimal(str(db_inquiry.total or 0)),
                             # DATA-2: the booking carries the currency the guest was quoted in, not a fixed USD.
-                            currency=db_inquiry.currency or CurrencyCode.USD,
-                            payment_status=PaymentTransactionStatus.PENDING,
+                            currency=db_inquiry.currency or CurrencyCode.LKR,
+                            payment_method=db_inquiry.payment_method,
+                            payment_status=initial_pay_status,
                             booked_at=db_inquiry.created_at or datetime.now(timezone.utc),
                         )
                         self.db.add(parent_booking)
+                        self.db.flush()
+                    elif confirm and parent_booking.status == BookingStatus.PENDING:
+                        parent_booking.status = BookingStatus.CONFIRMED
                         self.db.flush()
 
                     # Set foreign key on inquiry (SRV-PRC-10)
@@ -939,49 +968,76 @@ class BookingInquiryService:
                         self.db.flush()
 
                     self.db.flush()
-                    self.db.commit()
+                    if commit:
+                        self.db.commit()
 
                     # Refresh calendar so availability search reflects this booking
                     try:
                         from app.services.stay_inventory_service import StayInventoryService
-                        inv_service = StayInventoryService(self.db)
-                        room_type_ids = {rb["room_type"].id for rb in rooms_to_book}
-                        inv_service.refresh_calendar(prop.id, room_type_ids, check_in, check_out - timedelta(days=1))
-                        self.db.commit()
+                        with self.db.begin_nested():
+                            inv_service = StayInventoryService(self.db)
+                            room_type_ids = {rb["room_type"].id for rb in rooms_to_book}
+                            inv_service.refresh_calendar(prop.id, room_type_ids, check_in, check_out - timedelta(days=1))
+                        if commit:
+                            self.db.commit()
                     except Exception as cal_ex:
                         logger.error(f"Error refreshing calendar for stay booking on {prop.name}: {cal_ex}")
 
                     logger.info(f"Auto-provisioned StayBooking with {len(units_to_allocate)} room units for inquiry {db_inquiry.reference} on property {prop.name}")
                 except Exception as ex:
-                    self.db.rollback()
+                    if commit:
+                        self.db.rollback()
                     logger.error(f"Failed to auto-provision StayBooking for inquiry {db_inquiry.reference}: {str(ex)}")
 
             elif listing:
                 # Safari, Tour, or Experience (Transfers excluded by earlier check)
                 try:
+                    target_booking_status = BookingStatus.CONFIRMED if confirm else BookingStatus.PENDING
+                    initial_pay_status = PaymentTransactionStatus.PENDING
                     parent_booking = self.db.query(Booking).filter(
                         Booking.booking_reference == db_inquiry.reference
                     ).first()
                     if not parent_booking:
                         parent_booking = Booking(
                             booking_reference=db_inquiry.reference,
-                            user_id=system_user.id if system_user else None,
-                            status=BookingStatus.CONFIRMED,
-                            total_amount=Decimal(str(db_inquiry.total or 100)),
+                            user_id=target_user.id if target_user else None,
+                            status=target_booking_status,
+                            total_amount=Decimal(str(db_inquiry.total or 0)),
                             # DATA-2: the booking carries the currency the guest was quoted in, not a fixed USD.
-                            currency=db_inquiry.currency or CurrencyCode.USD,
-                            payment_status=PaymentTransactionStatus.PENDING,
+                            currency=db_inquiry.currency or CurrencyCode.LKR,
+                            payment_method=db_inquiry.payment_method,
+                            payment_status=initial_pay_status,
                             booked_at=db_inquiry.created_at or datetime.now(timezone.utc),
                         )
                         self.db.add(parent_booking)
                         self.db.flush()
+                    elif confirm and parent_booking.status == BookingStatus.PENDING:
+                        parent_booking.status = BookingStatus.CONFIRMED
+                        self.db.flush()
+
+                    # Link parent Booking to inquiry so webhooks, vendor views, and cancellation release work reliably.
+                    db_inquiry.booking_id = parent_booking.id
+                    if confirm:
+                        db_inquiry.status = InquiryStatus.CONVERTED_TO_BOOKING
+
+                    existing_item = self.db.query(BookingItem).filter(
+                        BookingItem.booking_id == parent_booking.id,
+                        BookingItem.listing_id == listing.id,
+                    ).first()
+                    if existing_item:
+                        # Capacity was already reserved when the inquiry was created; don't double-reserve on confirm.
+                        self.db.flush()
+                        if commit:
+                            self.db.commit()
+                        continue
 
                     variant = None
                     v_id_val = item.get("variant_id") or item.get("variantId")
                     if v_id_val:
                         try:
                             variant = self.db.query(ListingVariant).filter(
-                                ListingVariant.id == UUID(str(v_id_val))
+                                ListingVariant.id == UUID(str(v_id_val)),
+                                ListingVariant.listing_id == listing.id,
                             ).first()
                         except ValueError:
                             pass
@@ -993,6 +1049,14 @@ class BookingInquiryService:
                                 ListingVariant.name.ilike(f"%{v_name.strip()}%")
                             ).first()
                     if not variant:
+                        submitted_price = Decimal(str(item.get("price") or 0))
+                        if submitted_price > 0:
+                            for candidate in (listing.variants or []):
+                                c_amt = (candidate.pricing or {}).get("amount")
+                                if c_amt is not None and abs(Decimal(str(c_amt)) - submitted_price) <= Decimal("0.01"):
+                                    variant = candidate
+                                    break
+                    if not variant:
                         variant = self.db.query(ListingVariant).filter(
                             ListingVariant.listing_id == listing.id
                         ).first()
@@ -1002,32 +1066,29 @@ class BookingInquiryService:
                             name="Standard Package",
                             capacity_min=1,
                             capacity_max=20,
-                            pricing={"amount": float(item.get("price") or 100), "currency": "USD", "priority": 0},
+                            pricing={"amount": float(item.get("price") or 0), "currency": "LKR", "priority": 0},
                             is_default=True,
                         )
                         self.db.add(variant)
                         self.db.flush()
 
                     qty = int(item.get("travel_count") or item.get("travelCount") or db_inquiry.number_of_travelers or 1)
-                    unit_price = float(item.get("price") or 100)
-                    total_price = unit_price * qty
+                    unit_price = float(item.get("price") or 0)
+                    booking_unit_val = str(getattr(variant.booking_unit, "value", variant.booking_unit) or "").lower()
+                    is_flat_unit = booking_unit_val in ("per_vehicle", "per_group", "per_package")
+                    total_price = unit_price if is_flat_unit else unit_price * qty
 
-                    existing_item = self.db.query(BookingItem).filter(
-                        BookingItem.booking_id == parent_booking.id,
-                        BookingItem.listing_id == listing.id,
-                    ).first()
-                    if not existing_item:
-                        b_item = BookingItem(
-                            booking_id=parent_booking.id,
-                            listing_id=listing.id,
-                            variant_id=variant.id,
-                            travel_date=check_in,
-                            quantity=qty,
-                            unit_price=unit_price,
-                            total_price=total_price,
-                        )
-                        self.db.add(b_item)
-                        self.db.flush()
+                    b_item = BookingItem(
+                        booking_id=parent_booking.id,
+                        listing_id=listing.id,
+                        variant_id=variant.id,
+                        travel_date=check_in,
+                        quantity=qty,
+                        unit_price=unit_price,
+                        total_price=total_price,
+                    )
+                    self.db.add(b_item)
+                    self.db.flush()
 
                     # Lock parent ListingVariant first to serialize first-booking AvailabilityCalendar creation
                     variant_lock_q = self.db.query(ListingVariant).filter(ListingVariant.id == variant.id)
@@ -1041,7 +1102,8 @@ class BookingInquiryService:
                     cap = locked_variant.capacity_max or 10
                     try:
                         if listing.listing_type == ListingType.SAFARI and getattr(listing, "safari_detail", None):
-                            pkgs = (listing.safari_detail.extra_details or {}).get("jeepPackages") or []
+                            ex_det = listing.safari_detail.extra_details or {}
+                            pkgs = ex_det.get("jeepPackages") or ex_det.get("safariPackages") or []
                             matched_pkg = next(
                                 (p for p in pkgs if p.get("name") and str(p["name"]).lower() in str(locked_variant.name or "").lower()),
                                 None,
@@ -1070,13 +1132,13 @@ class BookingInquiryService:
                         pass
                     avail_cal = avail_q.first()
 
-                    # For per-vehicle / per-group packages, each booking consumes 1 unit; per-person consumes qty
-                    booking_unit_val = str(getattr(locked_variant.booking_unit, "value", locked_variant.booking_unit) or "").lower()
-                    units_needed = 1 if booking_unit_val in ("per_vehicle", "per_group") else qty
+                    # For per-vehicle / per-group / per-package, each booking consumes 1 unit; per-person consumes qty
+                    units_needed = 1 if is_flat_unit else qty
 
                     if not avail_cal:
                         if cap < units_needed:
-                            self.db.rollback()
+                            if commit:
+                                self.db.rollback()
                             raise HTTPException(
                                 status_code=status.HTTP_409_CONFLICT,
                                 detail=f"Not enough availability for {listing.title} on {check_in}.",
@@ -1092,7 +1154,8 @@ class BookingInquiryService:
                         self.db.add(avail_cal)
                     else:
                         if (avail_cal.available_capacity or 0) < units_needed:
-                            self.db.rollback()
+                            if commit:
+                                self.db.rollback()
                             raise HTTPException(
                                 status_code=status.HTTP_409_CONFLICT,
                                 detail=f"Sorry, {listing.title} is fully booked on {check_in}.",
@@ -1102,12 +1165,14 @@ class BookingInquiryService:
                         if avail_cal.available_capacity == 0:
                             avail_cal.available_status = "SOLD_OUT"
                     self.db.flush()
-                    self.db.commit()
+                    if commit:
+                        self.db.commit()
                     logger.info(f"Auto-provisioned {listing.listing_type.value} booking and reserved capacity for inquiry {db_inquiry.reference} on {listing.title}")
                 except HTTPException:
                     raise
                 except Exception as non_stay_err:
-                    self.db.rollback()
+                    if commit:
+                        self.db.rollback()
                     logger.error(f"Error provisioning non-stay booking for inquiry {db_inquiry.reference}: {non_stay_err}")
 
     def _release_stay_bookings(self, db_inquiry: BookingInquiry) -> None:
@@ -1156,7 +1221,7 @@ class BookingInquiryService:
                             continue
                         variant_obj = self.db.query(ListingVariant).filter(ListingVariant.id == b_item.variant_id).first()
                         unit_val = str(getattr(variant_obj.booking_unit, "value", variant_obj.booking_unit) or "").lower() if variant_obj else ""
-                        units_to_restore = 1 if unit_val in ("per_vehicle", "per_group") else max(1, int(b_item.quantity or 1))
+                        units_to_restore = 1 if unit_val in ("per_vehicle", "per_group", "per_package") else max(1, int(b_item.quantity or 1))
                         avail_q = self.db.query(AvailabilityCalendar).filter(
                             AvailabilityCalendar.variant_id == b_item.variant_id,
                             func.date(AvailabilityCalendar.service_date) == b_item.travel_date,
@@ -1182,20 +1247,20 @@ class BookingInquiryService:
 
     def release_abandoned_online_inquiries(self, ttl_minutes: int = 30) -> int:
         """
-        Expire PENDING online-payment inquiries older than `ttl_minutes` that never
+        Expire PENDING_CONTACT online-payment inquiries older than `ttl_minutes` that never
         completed PayHere checkout (no AUTHORIZED or SUCCEEDED payment), freeing held
         rooms and safari/experience slots automatically.
         """
         from datetime import timedelta
         from app.models.enum import PaymentMethod
-        from app.payments.models import PaymentTransaction
+        from app.payments.models import Payment
         from app.payments.constants import PaymentStatus as TxStatus, TargetType
 
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=ttl_minutes)
         stale_inquiries = (
             self.db.query(BookingInquiry)
             .filter(
-                BookingInquiry.status == InquiryStatus.PENDING,
+                BookingInquiry.status == InquiryStatus.PENDING_CONTACT,
                 BookingInquiry.payment_method == PaymentMethod.ONLINE,
                 BookingInquiry.created_at < cutoff,
             )
@@ -1204,11 +1269,11 @@ class BookingInquiryService:
         released = 0
         for inq in stale_inquiries:
             has_live_payment = (
-                self.db.query(PaymentTransaction.id)
+                self.db.query(Payment.id)
                 .filter(
-                    PaymentTransaction.target_type == TargetType.BOOKING_INQUIRY.value,
-                    PaymentTransaction.target_id == inq.id,
-                    PaymentTransaction.status.in_([TxStatus.AUTHORIZED.value, TxStatus.SUCCEEDED.value]),
+                    Payment.target_type == TargetType.BOOKING_INQUIRY.value,
+                    Payment.target_id == inq.id,
+                    Payment.status.in_([TxStatus.AUTHORIZED.value, TxStatus.SUCCEEDED.value]),
                 )
                 .first()
                 is not None

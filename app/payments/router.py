@@ -143,6 +143,8 @@ def _send_payment_received_task(notice) -> None:
                         vdb.close()
                 except Exception:
                     logger.exception("Vendor confirmed-booking email failed for %s", notice.booking_reference)
+        elif notice.kind == "vendor_settlement":
+            logger.info("Vendor commission settlement %s paid (%s %s)", notice.booking_reference, notice.currency, notice.amount)
         else:
             email_provider.send_transport_payment_received(notice)
     except Exception:  # an email problem must never affect the webhook
@@ -201,6 +203,12 @@ def release_stale_holds(
     notices = service.release_stale_holds(db)
     for notice in notices:
         send_release_email_task(notice)
+    try:
+        from app.services.booking_inquiry_service import BookingInquiryService
+
+        BookingInquiryService(db).release_abandoned_online_inquiries(ttl_minutes=30)
+    except Exception as exc:
+        logger.warning("Abandoned checkout sweeper error: %s", exc)
     return HoldReleaseResult(released=len(notices), references=[n.booking_reference for n in notices])
 
 
@@ -237,4 +245,11 @@ def sweep_stale_holds(
     notices = service.release_stale_holds(db)
     for notice in notices:
         notifications.send_release_notice(notice)
-    return {"released_count": len(notices)}
+    abandoned_released = 0
+    try:
+        from app.services.booking_inquiry_service import BookingInquiryService
+
+        abandoned_released = BookingInquiryService(db).release_abandoned_online_inquiries(ttl_minutes=30)
+    except Exception as exc:
+        logger.warning("Abandoned checkout sweeper error: %s", exc)
+    return {"released_count": len(notices), "abandoned_released": abandoned_released}

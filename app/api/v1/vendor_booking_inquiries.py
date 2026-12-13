@@ -89,6 +89,10 @@ def list_vendor_booking_inquiries(
     payment_status_by_inquiry = BookingInquiryService(db).latest_payment_statuses([inq.id for inq in all_inquiries])
 
     for inq in all_inquiries:
+        # Vendors should never see abandoned/unpaid online checkouts (Admin can still inspect them).
+        if not is_admin and BookingInquiryService.is_unpaid_online_checkout(inq, payment_status_by_inquiry.get(inq.id)):
+            continue
+
         cart_items = inq.cart_items or []
         
         if not is_admin and vendor_target_ids is not None:

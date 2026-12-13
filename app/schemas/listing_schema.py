@@ -516,7 +516,7 @@ class ListingBase(CoordinateMixin):
 
 
 class ListingCreate(ListingBase):
-    pass
+    vendor_id: UUID | None = None
 
 
 class ListingUpdate(CoordinateMixin):
@@ -528,6 +528,8 @@ class ListingUpdate(CoordinateMixin):
     status: ListingStatus | None = None
     base_currency: CurrencyCode | None = None
     is_active: bool | None = None
+    resubmitted_at: datetime | None = None
+    rejection_reason: str | None = None
     hotel_detail: HotelDetailUpdate | None = None
     tour_detail: TourDetailUpdate | None = None
     safari_detail: SafariDetailUpdate | None = None

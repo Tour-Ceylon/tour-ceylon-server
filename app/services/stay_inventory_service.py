@@ -575,6 +575,22 @@ class StayInventoryService:
         parent = stay_booking.booking
 
         response.reference = metadata.get("inquiry_reference") or (parent.booking_reference if parent else None)
+        if inquiry is not None:
+            response.inquiry_id = inquiry.id
+            pm_raw = getattr(inquiry.payment_method, "value", inquiry.payment_method)
+            response.payment_method = str(pm_raw).lower() if pm_raw else None
+        elif parent is not None and getattr(parent, "payment_method", None):
+            pm_raw = getattr(parent.payment_method, "value", parent.payment_method)
+            response.payment_method = str(pm_raw).lower() if pm_raw else None
+
+        parent_pay = getattr(parent, "payment_status", None) if parent is not None else None
+        parent_pay_val = str(getattr(parent_pay, "value", parent_pay) or "").lower()
+        if parent_pay_val == "succeeded":
+            response.payment_status = "paid"
+        elif parent_pay_val:
+            response.payment_status = parent_pay_val
+        else:
+            response.payment_status = "pending"
 
         # Calculate stay room subtotal over nights
         room_subtotal = Decimal("0")

@@ -107,7 +107,7 @@ def contains_stay(db: Session, cart_items: Any) -> bool:
     return any(is_stay_line(db, item) for item in (cart_items or []))
 
 
-INSTANT_CONFIRMATION_TYPES = frozenset({"hotel", "safari", "activity"})
+INSTANT_CONFIRMATION_TYPES = frozenset({"hotel", "safari", "experience", "activity"})
 
 
 def is_instant_confirmation_cart(db: Session, cart_items: Any) -> bool:
@@ -161,7 +161,7 @@ def is_instant_confirmation_cart(db: Session, cart_items: Any) -> bool:
                     return False
             except Exception:
                 pass
-        elif ltype == "activity":
+        elif ltype in ("experience", "activity"):
             try:
                 with db.begin_nested():
                     detail = getattr(listing, "activity_detail", None)
@@ -233,25 +233,58 @@ def _travelers(item: dict) -> int:
     return count if count >= 1 else 1
 
 
-def _price_variant_listing(listing: Listing, item: dict, currency: str) -> Decimal:
-    """Tours, packages, safaris and experiences are priced per person.
+FLAT_BOOKING_UNITS = frozenset({"per_vehicle", "per_group", "per_package"})
 
-    The submitted price must be one of the listing's variant prices, and the
-    line costs that price times the number of travelers (as the cart shows).
+
+def _price_variant_listing(listing: Listing, item: dict, currency: str) -> Decimal:
+    """Tours, packages, safaris and experiences.
+
+    The submitted price must match one of the listing's active variant prices.
+    Per-vehicle / per-group / per-package variants are priced flat (1x per booking);
+    per-person variants are priced per traveler (`price x travelers`).
     """
     price = _dec(item.get("price"))
-    amounts: List[Decimal] = []
-    for variant in listing.variants or []:
-        if getattr(variant, "is_active", True) is False:
-            continue
-        pricing = variant.pricing
-        if not pricing or _enum_value(pricing.get("currency")) != currency:
-            continue
-        amounts.append(_dec(pricing.get("amount")))
-    if not amounts:
+    active_variants = [
+        v for v in (listing.variants or [])
+        if getattr(v, "is_active", True) is not False
+        and v.pricing
+        and _enum_value(v.pricing.get("currency")) == currency
+    ]
+    if not active_variants:
         raise PaymentError(409, UNVERIFIABLE)
-    if not any(_close(price, amount) for amount in amounts):
+
+    matched_variant = None
+    raw_vid = _get(item, "variant_id", "variantId")
+    if raw_vid:
+        try:
+            vid = UUID(str(raw_vid))
+            matched_variant = next((v for v in active_variants if v.id == vid), None)
+        except (ValueError, TypeError):
+            pass
+    if matched_variant is None:
+        raw_vname = _get(item, "variant_name", "variantName")
+        if raw_vname:
+            vname_lower = str(raw_vname).strip().lower()
+            matched_variant = next(
+                (v for v in active_variants if (v.name or "").strip().lower() == vname_lower),
+                None,
+            )
+    if matched_variant is None:
+        matched_variant = next(
+            (v for v in active_variants if _close(price, _dec(v.pricing.get("amount")))),
+            None,
+        )
+
+    if matched_variant is None or not _close(price, _dec(matched_variant.pricing.get("amount"))):
         raise PaymentError(409, PRICE_CHANGED)
+
+    unit_val = str(
+        getattr(matched_variant.booking_unit, "value", matched_variant.booking_unit)
+        or _get(item, "booking_unit", "bookingUnit")
+        or ""
+    ).lower()
+    if unit_val in FLAT_BOOKING_UNITS:
+        return _money(price)
     return _money(price * _travelers(item))
 
 

@@ -55,6 +55,17 @@ def format_amount(amount: Decimal) -> str:
     return f"{Decimal(amount).quantize(Decimal('0.01')):f}"
 
 
+def _sanitize_phone(phone: Optional[str]) -> str:
+    """Clean phone formatting for PayHere (remove spaces/dashes and redundant leading 0 after +94)."""
+    raw = (phone or "").strip()
+    if not raw:
+        return "0770000000"
+    cleaned = "".join(ch for ch in raw if ch.isdigit() or ch == "+")
+    if cleaned.startswith("+940") and len(cleaned) >= 12:
+        cleaned = "+94" + cleaned[4:]
+    return cleaned or "0770000000"
+
+
 class PayHereProvider(PaymentProvider):
     name = "payhere"
 
@@ -131,10 +142,18 @@ class PayHereProvider(PaymentProvider):
 
         amount = format_amount(request.amount)
         c = request.customer
+        clean_address = (c.address or "").strip()
+        clean_city = (c.city or "").strip()
+        if not clean_address or clean_address.upper() == "N/A":
+            clean_address = "Sri Lanka"
+        if not clean_city or clean_city.upper() == "N/A":
+            clean_city = "Colombo"
+        return_url = (request.return_url or settings.CLIENT_RETURN_URL or "").strip()
+        cancel_url = (request.cancel_url or settings.CLIENT_CANCEL_URL or "").strip()
         return {
             "merchant_id": self._merchant_id,
-            "return_url": settings.CLIENT_RETURN_URL.strip(),
-            "cancel_url": settings.CLIENT_CANCEL_URL.strip(),
+            "return_url": return_url,
+            "cancel_url": cancel_url,
             "notify_url": settings.PUBLIC_API_URL.strip().rstrip("/") + self.notify_path,
             "order_id": request.order_id,
             "items": request.description,
@@ -143,10 +162,10 @@ class PayHereProvider(PaymentProvider):
             "first_name": c.first_name,
             "last_name": c.last_name,
             "email": c.email,
-            "phone": c.phone,
-            "address": c.address,
-            "city": c.city,
-            "country": c.country,
+            "phone": _sanitize_phone(c.phone),
+            "address": clean_address,
+            "city": clean_city,
+            "country": (c.country or "").strip() or "Sri Lanka",
             "custom_1": request.internal_payment_id,
             "custom_2": request.internal_reference,
             "hash": self.checkout_hash(request.order_id, amount, currency),

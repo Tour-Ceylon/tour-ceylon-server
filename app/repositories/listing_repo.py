@@ -32,6 +32,7 @@ class ListingRepository:
     BASE_FIELDS = {
         "listing_type",
         "destination_id",
+        "vendor_id",
         "title",
         "slug",
         "description",
@@ -40,6 +41,8 @@ class ListingRepository:
         "status",
         "base_currency",
         "is_active",
+        "resubmitted_at",
+        "rejection_reason",
     }
     MEDIA_FIELD = "media"
     VARIANTS_FIELD = "variants"
@@ -170,12 +173,18 @@ class ListingRepository:
             if not joined_variants:
                 query = query.join(Listing.variants)
                 joined_variants = True
-            filters.append(ListingVariant.capacity_max >= total_guests)
+            filters.append(
+                or_(
+                    ListingVariant.capacity_max.is_(None),
+                    ListingVariant.capacity_max >= total_guests,
+                )
+            )
 
-        # Date range availability filter
+        # Date range availability filter (Stay property room inventory only; Safaris/Experiences use variant calendars)
         if search_params.start_date:
             try:
                 from datetime import datetime, date, timedelta
+                from app.models.enum import ListingType
                 s_val = search_params.start_date
                 e_val = search_params.end_date
                 s_date = s_val.date() if isinstance(s_val, datetime) else s_val if isinstance(s_val, date) else datetime.fromisoformat(str(s_val).replace("Z", "+00:00")).date()
@@ -191,7 +200,12 @@ class ListingRepository:
                 from app.services.stay_inventory_service import StayInventoryService
                 inventory_service = StayInventoryService(self.db)
                 avail_ids = inventory_service.get_available_stay_property_ids(s_date, e_date)
-                filters.append(Listing.id.in_(list(avail_ids)))
+                filters.append(
+                    or_(
+                        Listing.listing_type != ListingType.HOTEL,
+                        Listing.id.in_(list(avail_ids)),
+                    )
+                )
             except Exception as exc:
                 print("Error filtering stay search availability by date range:", exc)
 
