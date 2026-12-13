@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Enum, Float, ForeignKey, String, Text, UUID, and_
+from sqlalchemy import Column, DateTime, Enum, Float, ForeignKey, String, Text, UUID, and_
 from sqlalchemy.orm import foreign, relationship
 
 from app.models.base import Base, SoftDeleteMixin, TimestampMixin, UUIDMixin
@@ -29,6 +29,8 @@ class Listing(Base, UUIDMixin, TimestampMixin, SoftDeleteMixin):
     )
     cover_media_id = Column(UUID(as_uuid=True), ForeignKey("media_assets.id"), nullable=True)
     vendor_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True, index=True)
+    rejection_reason = Column(Text, nullable=True)
+    resubmitted_at = Column(DateTime(timezone=True), nullable=True)
 
     destination = relationship("Destination", back_populates="listings")
     vendor = relationship("User", foreign_keys=[vendor_id])

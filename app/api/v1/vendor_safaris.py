@@ -28,13 +28,12 @@ logger = logging.getLogger("app.vendor_safaris")
 
 def require_safari_vendor(current_user: User = Depends(get_current_user)) -> User:
     role = current_user.role.value if hasattr(current_user.role, "value") else current_user.role
-    categories = current_user.approved_categories or ["Safari"]
     if role in {UserRole.ADMIN.value, "ADMIN", "admin"}:
         return current_user
     if role != UserRole.VENDOR.value:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only vendors or admins can manage safaris")
-    if "Safari" not in categories:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Vendor is not approved for Safari listings")
+    if current_user.vendor_status != "approved":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Vendor is not approved")
     return current_user
 
 

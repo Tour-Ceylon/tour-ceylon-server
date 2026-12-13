@@ -208,8 +208,26 @@ def test_tampered_or_foreign_token_is_rejected(monkeypatch):
 
 # ---- approve, then pay ----------------------------------------------------------------------
 
-def test_stay_cannot_be_paid_before_the_team_approves(client, session_factory):
+def _set_manual_approval(session_factory):
+    """Mark the test stay property as manual-approval (instantConfirmation=False)."""
+    with session_factory() as db:
+        for prop in db.query(StayProperty).all():
+            prop.policies = {**(prop.policies or {}), "instantConfirmation": False}
+        db.commit()
+
+
+def test_stay_supports_instant_checkout_by_default(client, session_factory):
+    """Booking.com/Agoda standard: default stays allow instant online checkout without manual wait."""
     inquiry = make_stay_inquiry(session_factory)
+    body = {"target_type": "booking_inquiry", "target_id": str(inquiry.id),
+            "booking_reference": inquiry.reference, "customer_email": inquiry.email}
+    assert client.post("/api/v1/payments/checkout", json=body).status_code == 200
+
+
+def test_stay_cannot_be_paid_before_the_team_approves(client, session_factory):
+    """When a property explicitly disables instant confirmation, it requires team approval before payment."""
+    inquiry = make_stay_inquiry(session_factory)
+    _set_manual_approval(session_factory)
     body = {"target_type": "booking_inquiry", "target_id": str(inquiry.id),
             "booking_reference": inquiry.reference, "customer_email": inquiry.email}
     res = client.post("/api/v1/payments/checkout", json=body)
@@ -290,6 +308,7 @@ def test_pay_email_contains_link_total_and_expiry(session_factory, monkeypatch):
 
 def test_pay_link_summary_states(client, session_factory):
     inquiry = make_stay_inquiry(session_factory)
+    _set_manual_approval(session_factory)
     token = token_for(inquiry)
     url = f"/api/v1/payments/pay-link/{token}"
 
@@ -318,6 +337,7 @@ def test_expired_link_is_gone(client, session_factory, monkeypatch):
 
 def test_link_checkout_requires_approval_and_charges_the_server_price(client, session_factory):
     inquiry = make_stay_inquiry(session_factory)
+    _set_manual_approval(session_factory)
     token = token_for(inquiry)
     assert client.post(f"/api/v1/payments/pay-link/{token}/checkout").status_code == 409
     approve(session_factory, inquiry)

@@ -32,6 +32,8 @@ class CheckoutRequest:
     customer: CheckoutCustomer
     internal_reference: str = ""
     internal_payment_id: str = ""
+    return_url: Optional[str] = None
+    cancel_url: Optional[str] = None
 
 
 @dataclass(frozen=True)

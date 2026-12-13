@@ -26,6 +26,7 @@ class AdminDashboardListingRepository:
                 joinedload(Listing.tour_detail),
                 joinedload(Listing.safari_detail),
                 joinedload(Listing.transfer_detail),
+                joinedload(Listing.activity_detail),
                 selectinload(Listing.media_assets),
                 selectinload(Listing.variants).selectinload(ListingVariant.pricing_rules),
             )

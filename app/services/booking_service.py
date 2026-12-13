@@ -64,11 +64,14 @@ class BookingService:
         self, listing_id: UUID, start_date: date, end_date: date
     ) -> ListingAvailabilityResponse:
         """Query real-time per-night availability for a listing between start_date and end_date."""
-        if end_date <= start_date:
+        if end_date < start_date:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="end_date must be after start_date",
+                detail="end_date cannot be before start_date",
             )
+        if end_date == start_date:
+            # Single-day bookings (Safaris, Experiences, Day Tours) query a 1-day window
+            end_date = start_date + timedelta(days=1)
 
         listing = self.db.query(Listing).filter(Listing.id == listing_id).first()
         if not listing:

@@ -65,8 +65,8 @@ def make_listing(db, listing_type, currency="USD"):
     return listing
 
 
-def add_variant(db, listing, name, amount, currency="USD"):
-    variant = ListingVariant(listing_id=listing.id, name=name, booking_unit=BookingUnit.PER_GROUP)
+def add_variant(db, listing, name, amount, currency="USD", booking_unit=BookingUnit.PER_PERSON):
+    variant = ListingVariant(listing_id=listing.id, name=name, booking_unit=booking_unit)
     db.add(variant)
     db.flush()
     db.add(
@@ -241,3 +241,61 @@ def test_three_item_cart_from_the_bug_report(db):
     priced = pricing.price_cart(db, items)
     assert priced.subtotal == Decimal("2780.00")
     assert priced.amount == Decimal("3113.60")
+
+
+def test_per_vehicle_and_per_group_charged_flat_rate(db):
+    """Per-vehicle Safari Jeep and per-group packages charge 1x flat rate regardless of traveler count."""
+    safari = make_listing(db, ListingType.SAFARI, "LKR")
+    jeep = add_variant(db, safari, "Toyota Hilux 4x4", 45000.0, "LKR", booking_unit=BookingUnit.PER_VEHICLE)
+    item = {
+        "listing_id": str(safari.id),
+        "variant_id": str(jeep.id),
+        "booking_unit": "per_vehicle",
+        "title": "Yala Safari",
+        "travel_date": "2027-04-01",
+        "travel_count": 4,
+        "price": 45000,
+        "base_currency": "LKR",
+    }
+    priced = pricing.price_cart(db, [item])
+    assert priced.currency == "LKR"
+    assert priced.subtotal == Decimal("45000.00")
+    assert priced.taxes == Decimal("5400.00")
+    assert priced.amount == Decimal("50400.00")
+
+    from app.services.inquiry_totals import compute_totals
+    from types import SimpleNamespace
+
+    ns = SimpleNamespace(
+        price=Decimal("45000"),
+        travel_count=4,
+        travel_date="2027-04-01",
+        travel_date_end=None,
+        selected_rooms=None,
+        booking_unit="per_vehicle",
+        base_currency="LKR",
+    )
+    totals = compute_totals([ns], "LKR")
+    assert totals.subtotal == Decimal("45000.00")
+    assert totals.total == Decimal("50400.00")
+
+
+def test_instant_confirmation_covers_stay_safari_and_experience_not_tour(db):
+    safari = make_listing(db, ListingType.SAFARI, "LKR")
+    experience = make_listing(db, ListingType.EXPERIENCE, "LKR")
+    tour = make_listing(db, ListingType.TOUR, "LKR")
+
+    assert pricing.is_instant_confirmation_cart(db, [{"listing_id": str(safari.id)}]) is True
+    assert pricing.is_instant_confirmation_cart(db, [{"listing_id": str(experience.id)}]) is True
+    assert pricing.is_instant_confirmation_cart(db, [{"listing_id": str(tour.id)}]) is False
+    # Mixed cart with a Tour stays manual confirmation
+    assert pricing.is_instant_confirmation_cart(db, [{"listing_id": str(safari.id)}, {"listing_id": str(tour.id)}]) is False
+
+
+def test_payhere_phone_and_address_sanitization():
+    from app.payments.providers.payhere import _sanitize_phone
+
+    assert _sanitize_phone("+94 0763049882") == "+94763049882"
+    assert _sanitize_phone("+94 77 123 4567") == "+94771234567"
+    assert _sanitize_phone("076-304-9882") == "0763049882"
+    assert _sanitize_phone("") == "0770000000"

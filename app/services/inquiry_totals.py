@@ -31,8 +31,17 @@ def _money(value: Decimal) -> Decimal:
     return value.quantize(CENT, rounding=ROUND_HALF_UP)
 
 
+FLAT_BOOKING_UNITS = frozenset({"per_vehicle", "per_group", "per_package"})
+
+
 def _is_stay_line(item) -> bool:
     return bool(getattr(item, "selected_rooms", None)) or getattr(item, "travel_date_end", None) is not None
+
+
+def _is_flat_unit_line(item) -> bool:
+    raw_unit = getattr(item, "booking_unit", None) or getattr(item, "bookingUnit", None)
+    val = str(getattr(raw_unit, "value", raw_unit) or "").lower()
+    return val in FLAT_BOOKING_UNITS
 
 
 def line_total(item) -> Decimal:
@@ -40,10 +49,12 @@ def line_total(item) -> Decimal:
     if _is_stay_line(item):
         nights = nights_between(item.travel_date, item.travel_date_end)
         return _money(price * nights)
+    if _is_flat_unit_line(item):
+        return _money(price)
     return _money(price * max(int(item.travel_count or 1), 1))
 
 
-def compute_totals(cart_items: Iterable, fallback_currency: str = "USD") -> InquiryTotals:
+def compute_totals(cart_items: Iterable, fallback_currency: str = "LKR") -> InquiryTotals:
     items = list(cart_items)
     subtotal = _money(sum((line_total(i) for i in items), Decimal(0)))
     taxes = _money(subtotal * TAX_RATE)
