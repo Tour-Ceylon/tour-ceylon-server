@@ -1,5 +1,6 @@
 import base64
 import binascii
+from datetime import datetime, timezone
 import re
 from uuid import UUID
 
@@ -87,7 +88,6 @@ class StayRepository:
         if is_admin:
             db_property = self.get_by_id(property_id)
             if db_property is None:
-                from app.models.listing import Listing
                 listing = self.db.query(Listing).filter(Listing.id == property_id).first()
                 if listing:
                     db_property = self.create_from_listing(listing.vendor_id, property_id)
@@ -105,22 +105,42 @@ class StayRepository:
 
             previous_status = str(db_property.status or "").lower()
             incoming_status = str(data.get("status") or "").lower()
+            was_rejected_resubmit = (
+                not is_admin
+                and previous_status == "rejected"
+                and incoming_status != "draft"
+            )
 
             # Status preservation rule:
             # If the property was already approved/published, keep it approved/published unless explicitly set to 'draft'.
+            # If a vendor edits & submits a rejected property, transition it to 'submitted' (resubmitted for review).
             # Admin updates for active listings also ensure approved status.
             if previous_status in {"approved", "published"} and incoming_status != "draft":
                 data["status"] = previous_status
+            elif was_rejected_resubmit:
+                data["status"] = "submitted"
             elif is_admin and incoming_status in {"submitted", "approved", "published"}:
                 data["status"] = "approved"
+
+            existing_rejection_reason = (db_property.metadata_json or {}).get("rejectionReason")
 
             for key, value in self._property_model_data(data, target_vendor_id).items():
                 if key == "vendor_id":
                     continue
                 setattr(db_property, key, value)
 
+            if was_rejected_resubmit and existing_rejection_reason:
+                meta = dict(db_property.metadata_json or {})
+                meta.setdefault("rejectionReason", existing_rejection_reason)
+                db_property.metadata_json = meta
+                flag_modified(db_property, "metadata_json")
+
             self._replace_children(db_property, data)
             self._ensure_listing_projection(db_property)
+            if was_rejected_resubmit and db_property.listing_id:
+                linked_listing = self.db.get(Listing, db_property.listing_id)
+                if linked_listing is not None:
+                    linked_listing.resubmitted_at = datetime.now(timezone.utc)
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -136,7 +156,6 @@ class StayRepository:
         if is_admin:
             db_property = self.get_by_id(property_id)
             if db_property is None:
-                from app.models.listing import Listing
                 listing = self.db.query(Listing).filter(Listing.id == property_id).first()
                 if listing:
                     db_property = self.create_from_listing(listing.vendor_id, property_id)
@@ -154,12 +173,21 @@ class StayRepository:
 
             previous_status = str(db_property.status or "").lower()
             incoming_status = str(data.get("status") or "").lower()
+            was_rejected_resubmit = (
+                not is_admin
+                and previous_status == "rejected"
+                and incoming_status != "draft"
+            )
 
             if "status" in data:
                 if previous_status in {"approved", "published"} and incoming_status != "draft" and not is_admin:
                     data["status"] = previous_status
+                elif was_rejected_resubmit:
+                    data["status"] = "submitted"
                 elif is_admin and incoming_status in {"submitted", "approved", "published"}:
                     data["status"] = "approved"
+            elif was_rejected_resubmit:
+                data["status"] = "submitted"
 
             direct_fields = [
                 "name",
@@ -222,6 +250,10 @@ class StayRepository:
                 self._replace_children(db_property, {"room_types": data["room_types"]})
 
             self._ensure_listing_projection(db_property)
+            if was_rejected_resubmit and db_property.listing_id:
+                linked_listing = self.db.get(Listing, db_property.listing_id)
+                if linked_listing is not None:
+                    linked_listing.resubmitted_at = datetime.now(timezone.utc)
             self.db.commit()
         except Exception:
             self.db.rollback()

@@ -445,7 +445,30 @@ def test_inquiry_payment_success_sends_receipt_and_team_alert_once(client, sessi
     assert receipts[0].booking_reference == "INQ-TEST0001" and receipts[0].customer_name == "Ada Lovelace"
     with session_factory() as db:
         assert db.execute(select(Payment)).scalars().first().status == "succeeded"
-        assert db.get(BookingInquiry, inquiry.id).status == InquiryStatus.PENDING_CONTACT  # workflow untouched
+        # Instant-confirmation Safari/Stay/Experience bookings auto-confirm on payment success.
+        assert db.get(BookingInquiry, inquiry.id).status == InquiryStatus.CONVERTED_TO_BOOKING
+        assert receipts[0].instant_confirmed is True
+
+
+def test_cancelled_inquiry_not_resurrected_by_late_webhook(client, session_factory, monkeypatch):
+    """Race condition guard: if an inquiry is cancelled before PayHere webhook arrives, keep it CANCELLED."""
+    receipts = []
+    monkeypatch.setattr(email_provider, "send_inquiry_payment_received", lambda n: receipts.append(n) or True)
+    monkeypatch.setattr(email_provider, "send_inquiry_payment_team_alert", lambda n: True)
+    inquiry = make_inquiry(session_factory)
+    order_id = client.post("/api/v1/payments/checkout", json=inquiry_body(inquiry)).json()["order_id"]
+
+    # Simulate customer cancelling right before the webhook lands
+    with session_factory() as db:
+        row = db.get(BookingInquiry, inquiry.id)
+        row.status = InquiryStatus.CANCELLED
+        db.commit()
+
+    body = signed_notification(order_id, amount="112.00")
+    assert notify(client, body).status_code == 200
+    with session_factory() as db:
+        assert db.get(BookingInquiry, inquiry.id).status == InquiryStatus.CANCELLED
+    assert receipts == []
 
 
 def test_inquiry_status_endpoint_for_guest(client, session_factory):
@@ -454,3 +477,26 @@ def test_inquiry_status_endpoint_for_guest(client, session_factory):
     url = f"/api/v1/payments/{data['payment_id']}/status"
     assert client.get(url, params={"email": inquiry.email}).status_code == 200
     assert client.get(url, params={"email": "eve@example.com"}).status_code == 404
+
+
+def test_retry_card_after_failed_attempt_succeeds(client, session_factory, monkeypatch):
+    """PayHere lets a guest retry a second card on the same order_id after status_code=-2 (Unknown card / declined)."""
+    receipts = []
+    monkeypatch.setattr(email_provider, "send_inquiry_payment_received", lambda n: receipts.append(n) or True)
+    monkeypatch.setattr(email_provider, "send_inquiry_payment_team_alert", lambda n: True)
+    inquiry = make_inquiry(session_factory)
+    order_id = client.post("/api/v1/payments/checkout", json=inquiry_body(inquiry)).json()["order_id"]
+
+    # First card attempt fails (-2)
+    failed_body = signed_notification(order_id, code="-2", amount="112.00")
+    assert notify(client, failed_body).status_code == 200
+    with session_factory() as db:
+        assert db.execute(select(Payment)).scalars().first().status == "failed"
+
+    # Guest retries with a valid card on the same checkout session -> succeeds (2)
+    success_body = signed_notification(order_id, code="2", amount="112.00")
+    assert notify(client, success_body).status_code == 200
+    with session_factory() as db:
+        assert db.execute(select(Payment)).scalars().first().status == "succeeded"
+        assert db.get(BookingInquiry, inquiry.id).status == InquiryStatus.CONVERTED_TO_BOOKING
+    assert len(receipts) == 1

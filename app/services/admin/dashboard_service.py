@@ -195,7 +195,8 @@ class AdminDashboardService:
 
     def create_listing(self, category: str, payload: dict, current_user=None) -> dict:
         category = self._validate_category(category)
-        if current_user and getattr(current_user.role, 'value', current_user.role) == UserRole.VENDOR.value:
+        is_vendor = bool(current_user and getattr(current_user.role, 'value', current_user.role) == UserRole.VENDOR.value)
+        if is_vendor:
             if category == "tour":
                 raise AdminAPIError(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -206,38 +207,65 @@ class AdminDashboardService:
                     status_code=status.HTTP_403_FORBIDDEN,
                     message="Your vendor account must be approved before creating listings.",
                 )
-            approved = [str(c).strip().lower() for c in (getattr(current_user, "approved_categories", None) or [])]
-            if approved and category not in approved:
-                raise AdminAPIError(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    message=f"Your vendor account is not approved for '{category}' listings.",
-                )
         model_data = self._listing_model_data(category, payload)
-        if current_user and getattr(current_user.role, 'value', current_user.role) == UserRole.VENDOR.value:
+        if is_vendor:
             model_data['vendor_id'] = current_user.id
+            # Every vendor-submitted listing requires one-by-one Admin approval before going live.
+            model_data['status'] = ListingStatus.SUBMITTED
+            model_data['is_active'] = False
         listing = self.listings.create_listing(model_data)
         return self._build_listing_response(listing)
 
-    def update_listing(self, category: str, listing_id: UUID, payload: dict) -> dict:
+    def update_listing(self, category: str, listing_id: UUID, payload: dict, current_user=None) -> dict:
+        from datetime import datetime, timezone
+
         category = self._validate_category(category)
         listing = self.listings.get_listing(listing_id)
         if listing is None or listing.listing_type != self.LISTING_TYPE_MAP[category]:
             raise self._not_found("Listing not found")
 
+        is_vendor = bool(current_user and getattr(current_user.role, "value", current_user.role) == UserRole.VENDOR.value)
+        was_rejected = listing.status == ListingStatus.REJECTED
+
         listing_updates = self._listing_model_data(category, payload, partial=True)
+        if is_vendor and was_rejected:
+            # Vendor fixed a rejected listing -> resubmit for Admin review with a fresh resubmitted_at timestamp
+            listing_updates["status"] = ListingStatus.SUBMITTED
+            listing_updates["is_active"] = False
+            listing_updates["resubmitted_at"] = datetime.now(timezone.utc)
+
         updated = self.listings.update_listing(listing_id, listing_updates)
         if updated is None:
             raise self._not_found("Listing not found")
         return self._build_listing_response(updated)
 
-    def update_listing_status(self, category: str, listing_id: UUID, listing_status: ListingStatus) -> dict:
+    def update_listing_status(
+        self,
+        category: str,
+        listing_id: UUID,
+        listing_status: ListingStatus,
+        reason: str | None = None,
+    ) -> dict:
         category = self._validate_category(category)
         listing = self.listings.get_listing(listing_id)
         if listing is None or listing.listing_type != self.LISTING_TYPE_MAP[category]:
             raise self._not_found("Listing not found")
 
+        clean_reason = (reason or "").strip()
+        if listing_status == ListingStatus.REJECTED and not clean_reason:
+            raise AdminAPIError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                message="Please provide a rejection message explaining what needs to be corrected before rejecting.",
+            )
+
         listing.status = listing_status
         listing.is_active = listing_status == ListingStatus.PUBLISHED
+        if listing_status == ListingStatus.REJECTED:
+            listing.rejection_reason = clean_reason
+            listing.resubmitted_at = None
+        elif listing_status == ListingStatus.PUBLISHED:
+            listing.rejection_reason = None
+            listing.resubmitted_at = None
 
         if listing.listing_type == ListingType.HOTEL:
             stay_status = {
@@ -247,11 +275,37 @@ class AdminDashboardService:
                 ListingStatus.REJECTED: "REJECTED",
                 ListingStatus.ARCHIVED: "ARCHIVED",
             }[listing_status]
-            (
-                self.db.query(StayProperty)
-                .filter(StayProperty.listing_id == listing.id)
-                .update({"status": stay_status}, synchronize_session=False)
-            )
+            stay_props = self.db.query(StayProperty).filter(StayProperty.listing_id == listing.id).all()
+            for sp in stay_props:
+                sp.status = stay_status
+                meta = dict(sp.metadata_json or {})
+                if listing_status == ListingStatus.REJECTED:
+                    meta["rejectionReason"] = clean_reason
+                elif listing_status == ListingStatus.PUBLISHED:
+                    meta.pop("rejectionReason", None)
+                sp.metadata_json = meta
+
+        # Notify vendor by email when rejected (best-effort, never blocks status change)
+        if listing_status == ListingStatus.REJECTED and getattr(listing, "vendor", None) and getattr(listing.vendor, "email", None):
+            try:
+                from app.integrations.email_provider import email_provider
+
+                email_provider.send_email(
+                    to_email=listing.vendor.email,
+                    subject=f"Action Required: Your listing '{listing.title}' needs updates — Travel Ready Tours",
+                    html_content=(
+                        f"<h2>Listing Review Update</h2>"
+                        f"<p>Hi {listing.vendor.full_name or 'Partner'},</p>"
+                        f"<p>Your listing <strong>{listing.title}</strong> was not approved yet. "
+                        f"Please review the feedback from our team, update the listing, and resubmit it for review:</p>"
+                        f"<blockquote style='border-left:4px solid #ef4444;padding:8px 12px;background:#fef2f2;'>"
+                        f"{clean_reason}</blockquote>"
+                        f"<p>Once you save your changes in the Partner Portal, your listing will be marked as <strong>Resubmitted</strong> for priority review.</p>"
+                        f"<p>— Travel Ready Tours Team</p>"
+                    ),
+                )
+            except Exception:
+                pass
 
         self.db.commit()
         return self._build_listing_response(self.listings.get_listing(listing.id))
@@ -577,6 +631,8 @@ class AdminDashboardService:
             "description": listing.description,
             "is_active": listing.is_active,
             "status": getattr(listing.status, "value", listing.status),
+            "rejection_reason": getattr(listing, "rejection_reason", None),
+            "resubmitted_at": listing.resubmitted_at.isoformat() if getattr(listing, "resubmitted_at", None) else None,
             "created_at": listing.created_at.isoformat() if listing.created_at else None,
             "updated_at": listing.updated_at.isoformat() if listing.updated_at else None,
             "latitude": listing.latitude,

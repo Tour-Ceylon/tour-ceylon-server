@@ -51,6 +51,8 @@ class PaidNotice:
     kind: str = TargetType.TRANSPORT_BOOKING.value
     event: str = "paid"
     respond_by: Optional[datetime] = None
+    instant_confirmed: bool = False
+    inquiry_id: Optional[str] = None
 
 
 @dataclass
@@ -208,11 +210,12 @@ class BookingInquiryTarget:
     def not_payable_reason(self, inquiry: BookingInquiry, db: Session) -> Optional[str]:
         if inquiry.status == InquiryStatus.CANCELLED:
             return "This booking request was cancelled and cannot be paid."
-        # Without card holds, stays are paid only after the team has confirmed the rooms (approve, then pay).
-        # With holds the guest authorises first and is charged when the team confirms.
+        # Instant-confirmation stays/safaris/experiences can be paid immediately at checkout (Booking.com / Agoda standard).
+        # Only non-instant stays (e.g. manual approval or mixed with custom Tour Packages) wait for approval when holds are off.
         if (
             inquiry.status not in APPROVED_INQUIRY_STATUSES
             and pricing.contains_stay(db, inquiry.cart_items)
+            and not pricing.is_instant_confirmation_cart(db, inquiry.cart_items)
             and not hold_mode_enabled()
         ):
             return (
@@ -221,9 +224,15 @@ class BookingInquiryTarget:
             )
         return None
 
-    def awaiting_confirmation(self, inquiry: BookingInquiry) -> bool:
-        """True while the vendor/team has not yet accepted the request."""
-        return inquiry.status not in APPROVED_INQUIRY_STATUSES and inquiry.status != InquiryStatus.CANCELLED
+    def awaiting_confirmation(self, inquiry: BookingInquiry, db: Optional[Session] = None) -> bool:
+        """True while the vendor/team has not yet accepted a manual-confirmation request.
+        Instant-confirmation carts (Stays, Safaris, Experiences) do NOT wait for manual confirmation.
+        """
+        if inquiry.status in APPROVED_INQUIRY_STATUSES or inquiry.status == InquiryStatus.CANCELLED:
+            return False
+        if db is not None and pricing.is_instant_confirmation_cart(db, inquiry.cart_items):
+            return False
+        return True
 
     def is_closed(self, inquiry: BookingInquiry) -> bool:
         return inquiry.status == InquiryStatus.CANCELLED
@@ -329,8 +338,8 @@ class VendorSettlementTarget:
             first_name="Vendor",
             last_name="Partner",
             email="partner@tourceylon.com",
-            phone="0000000000",
-            address="N/A",
+            phone="0770000000",
+            address="Sri Lanka",
             city="Colombo",
             country="Sri Lanka",
         )
@@ -377,6 +386,8 @@ def initiate_checkout(
     customer_email: Optional[str],
     expected_amount: Optional[Decimal] = None,
     idempotency_key: Optional[str] = None,
+    return_url: Optional[str] = None,
+    cancel_url: Optional[str] = None,
 ) -> tuple[Payment, CheckoutInstructions]:
     try:
         provider = get_provider()
@@ -390,7 +401,15 @@ def initiate_checkout(
         raise PaymentError(404, "Booking not found")
 
     return _start_payment(
-        db, provider, target, target_type, obj, expected_amount, idempotency_key=idempotency_key
+        db,
+        provider,
+        target,
+        target_type,
+        obj,
+        expected_amount,
+        idempotency_key=idempotency_key,
+        return_url=return_url,
+        cancel_url=cancel_url,
     )
 
 
@@ -485,6 +504,8 @@ def _start_payment(
     expected_amount: Optional[Decimal],
     *,
     idempotency_key: Optional[str] = None,
+    return_url: Optional[str] = None,
+    cancel_url: Optional[str] = None,
 ):
     reason = target.not_payable_reason(obj, db)
     repo = PaymentRepository(db)
@@ -512,6 +533,8 @@ def _start_payment(
                     customer=target.customer(obj),
                     internal_reference=target.reference(obj),
                     internal_payment_id=str(existing.id),
+                    return_url=return_url,
+                    cancel_url=cancel_url,
                 )
                 try:
                     instructions = (
@@ -528,12 +551,12 @@ def _start_payment(
     if expected_amount is not None and abs(_two_dp(expected_amount) - amount) > pricing.TOLERANCE:
         raise PaymentError(409, "The price has changed. Please review your booking and try again.")
 
-    # Hold the card while the vendor/team has not answered yet; once confirmed there is nothing to wait for.
-    mode = (
-        PaymentMode.HOLD
-        if hold_mode_enabled(provider) and target.awaiting_confirmation(obj)
-        else PaymentMode.CHARGE
-    )
+    # When card holds + Merchant Capture API are enabled, route checkouts through
+    # PayHere /pay/authorize (fast & reliable in both Sandbox and Live):
+    # - Manual-confirmation bookings (Tour Packages / Transport) stay on 48h hold until approved.
+    # - Instant-confirmation bookings (Stays / Safaris / Experiences) & Vendor Commission
+    #   Settlements auto-capture immediately on the AUTHORIZED webhook in ~1-2 seconds.
+    mode = PaymentMode.HOLD if hold_mode_enabled(provider) else PaymentMode.CHARGE
 
     order_id = f"TRT-{target.reference(obj)}-{uuid.uuid4().hex[:8]}"[:64]
     try:
@@ -557,6 +580,8 @@ def _start_payment(
             customer=target.customer(obj),
             internal_reference=target.reference(obj),
             internal_payment_id=str(payment.id),
+            return_url=return_url,
+            cancel_url=cancel_url,
         )
         try:
             instructions = (
@@ -584,6 +609,8 @@ def _start_payment(
                         customer=target.customer(obj),
                         internal_reference=target.reference(obj),
                         internal_payment_id=str(existing.id),
+                        return_url=return_url,
+                        cancel_url=cancel_url,
                     )
                     retry_instructions = (
                         provider.create_authorization(retry_req)
@@ -597,7 +624,14 @@ def _start_payment(
     return payment, instructions
 
 
-def _notice_for(payment: Payment, target, obj, *, event: str = "paid") -> PaidNotice:
+def _notice_for(
+    payment: Payment,
+    target,
+    obj,
+    *,
+    event: str = "paid",
+    instant_confirmed: bool = False,
+) -> PaidNotice:
     return PaidNotice(
         booking_reference=target.reference(obj),
         customer_name=target.customer_name(obj),
@@ -608,6 +642,8 @@ def _notice_for(payment: Payment, target, obj, *, event: str = "paid") -> PaidNo
         kind=payment.target_type,
         event=event,
         respond_by=payment.hold_expires_at if event == "held" else None,
+        instant_confirmed=instant_confirmed,
+        inquiry_id=str(obj.id) if payment.target_type == TargetType.BOOKING_INQUIRY.value and obj is not None else None,
     )
 
 
@@ -678,9 +714,17 @@ def handle_notification(
             return NotifyResult(400, "missing authorization token")
         new = PaymentStatus.AUTHORIZED
 
-    # Idempotency: a final payment never changes, except a success can be charged back.
+    # Idempotency: a final payment never changes, EXCEPT:
+    # 1. SUCCEEDED -> CHARGEDBACK (dispute after capture)
+    # 2. FAILED / CANCELLED -> AUTHORIZED / SUCCEEDED (PayHere lets the customer retry
+    #    a different card on the same checkout session / order_id after a declined card!).
+    allow_retry_recovery = current in (PaymentStatus.FAILED, PaymentStatus.CANCELLED) and new in (
+        PaymentStatus.AUTHORIZED,
+        PaymentStatus.SUCCEEDED,
+    )
     if current in FINAL_STATUSES and not (
-        current == PaymentStatus.SUCCEEDED and new == PaymentStatus.CHARGEDBACK
+        (current == PaymentStatus.SUCCEEDED and new == PaymentStatus.CHARGEDBACK)
+        or allow_retry_recovery
     ):
         audit()
         return NotifyResult(200, "already processed")
@@ -689,7 +733,16 @@ def handle_notification(
         return NotifyResult(200, "already processed")
 
     target = _get_target(payment.target_type)
-    obj = target.load(db, payment.target_id)
+    if payment.target_type == TargetType.BOOKING_INQUIRY.value:
+        # Lock the BookingInquiry row to prevent concurrent Cancel-vs-PayHere-Webhook races.
+        obj = (
+            db.query(BookingInquiry)
+            .filter(BookingInquiry.id == payment.target_id)
+            .with_for_update()
+            .first()
+        )
+    else:
+        obj = target.load(db, payment.target_id)
 
     payment.status = new.value
     if event.provider_payment_id:
@@ -700,6 +753,59 @@ def handle_notification(
         payment.hold_expires_at = payment.authorized_at + timedelta(hours=settings.PAYMENT_HOLD_SLA_HOURS)
     if new == PaymentStatus.SUCCEEDED:
         payment.captured_at = _now()
+
+    instant_confirmed = False
+    if (
+        new == PaymentStatus.SUCCEEDED
+        and payment.target_type == TargetType.BOOKING_INQUIRY.value
+        and obj is not None
+    ):
+        if obj.status == InquiryStatus.CANCELLED:
+            # Race condition guard: booking was cancelled (by customer or expiry sweeper) before webhook arrived.
+            # Do NOT resurrect cancelled inventory; record the payment and log for automatic/manual refund.
+            logger.warning(
+                "Payment %s SUCCEEDED for already-CANCELLED inquiry %s; keeping cancelled to prevent overbooking.",
+                payment.order_id,
+                obj.reference,
+            )
+        else:
+            if (
+                pricing.is_instant_confirmation_cart(db, obj.cart_items)
+                and obj.status not in APPROVED_INQUIRY_STATUSES
+            ):
+                obj.status = InquiryStatus.CONVERTED_TO_BOOKING
+                db.add(obj)
+                db.flush()
+                try:
+                    from app.services.booking_inquiry_service import BookingInquiryService
+
+                    with db.begin_nested():
+                        BookingInquiryService(db)._auto_provision_stay_bookings(obj, confirm=True, commit=False)
+                except Exception as prov_exc:
+                    logger.error(
+                        "Instant confirmation provisioning failed for %s: %s",
+                        obj.reference,
+                        prov_exc,
+                    )
+                instant_confirmed = True
+            elif obj.status in APPROVED_INQUIRY_STATUSES:
+                instant_confirmed = True
+
+            # Record vendor online earning in ledger (idempotent; savepoint-protected).
+            try:
+                from app.services import vendor_finance_service
+
+                with db.begin_nested():
+                    vendor_finance_service.record_online_booking_earning(
+                        db,
+                        obj,
+                        _two_dp(payment.amount),
+                        payment.currency,
+                        service_start_at=target.service_start_at(obj),
+                    )
+            except Exception as ledger_exc:
+                logger.error("Could not record vendor ledger earning for %s: %s", payment.order_id, ledger_exc)
+
     if obj is not None:
         target.apply_status(db, obj, new)
     repo.add_event(
@@ -722,7 +828,11 @@ def handle_notification(
             except (PaymentError, PaymentProviderError) as exc:
                 logger.error("Auto-void failed after hold landed for %s: %s", payment.order_id, exc)
                 return NotifyResult(200, "ok")
-        if not target.awaiting_confirmation(obj):
+        try:
+            still_waiting = target.awaiting_confirmation(obj, db)
+        except TypeError:
+            still_waiting = target.awaiting_confirmation(obj)
+        if not still_waiting:
             try:
                 paid = _capture_payment(db, provider, payment, target, obj)
                 return NotifyResult(200, "ok", paid_notice=paid)
@@ -732,8 +842,8 @@ def handle_notification(
         return NotifyResult(200, "ok", paid_notice=_notice_for(payment, target, obj, event="held"))
 
     notice = None
-    if new == PaymentStatus.SUCCEEDED and obj is not None:
-        notice = _notice_for(payment, target, obj)
+    if new == PaymentStatus.SUCCEEDED and obj is not None and not target.is_closed(obj):
+        notice = _notice_for(payment, target, obj, instant_confirmed=instant_confirmed)
     return NotifyResult(200, "ok", notice)
 
 
@@ -757,18 +867,44 @@ def _capture_payment(db: Session, provider, payment: Payment, target, obj) -> Pa
     payment.captured_at = now
     if result.provider_payment_id:
         payment.provider_payment_id = result.provider_payment_id
+
+    instant_confirmed = False
+    if payment.target_type == TargetType.BOOKING_INQUIRY.value and obj is not None:
+        if (
+            pricing.is_instant_confirmation_cart(db, obj.cart_items)
+            and obj.status not in APPROVED_INQUIRY_STATUSES
+        ):
+            obj.status = InquiryStatus.CONVERTED_TO_BOOKING
+            db.add(obj)
+            db.flush()
+            try:
+                from app.services.booking_inquiry_service import BookingInquiryService
+
+                with db.begin_nested():
+                    BookingInquiryService(db)._auto_provision_stay_bookings(obj, confirm=True, commit=False)
+            except Exception as prov_exc:
+                logger.error(
+                    "Instant confirmation provisioning failed during auto-capture for %s: %s",
+                    obj.reference,
+                    prov_exc,
+                )
+            instant_confirmed = True
+        elif obj.status in APPROVED_INQUIRY_STATUSES:
+            instant_confirmed = True
+
     target.apply_status(db, obj, PaymentStatus.SUCCEEDED)
     if payment.target_type == TargetType.BOOKING_INQUIRY.value and obj is not None:
         try:
             from app.services import vendor_finance_service
 
-            vendor_finance_service.record_online_booking_earning(
-                db,
-                obj,
-                _two_dp(payment.amount),
-                payment.currency,
-                service_start_at=target.service_start_at(obj),
-            )
+            with db.begin_nested():
+                vendor_finance_service.record_online_booking_earning(
+                    db,
+                    obj,
+                    _two_dp(payment.amount),
+                    payment.currency,
+                    service_start_at=target.service_start_at(obj),
+                )
         except Exception as ledger_exc:
             logger.error("Could not record vendor ledger earning for %s: %s", payment.order_id, ledger_exc)
     PaymentRepository(db).add_event(
@@ -779,8 +915,8 @@ def _capture_payment(db: Session, provider, payment: Payment, target, obj) -> Pa
         status_code="2",
     )
     db.commit()
-    logger.info("Captured held payment %s", payment.order_id)
-    return _notice_for(payment, target, obj)
+    logger.info("Captured held payment %s (instant_confirmed=%s)", payment.order_id, instant_confirmed)
+    return _notice_for(payment, target, obj, instant_confirmed=instant_confirmed)
 
 
 def _void_payment(

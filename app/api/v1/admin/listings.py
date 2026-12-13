@@ -393,7 +393,7 @@ async def update_listing_status(
     service: AdminDashboardService = Depends(get_admin_service),
     current_user: User = Depends(require_role([UserRole.ADMIN])),
 ):
-    return service.update_listing_status(category, listing_id, payload.status)
+    return service.update_listing_status(category, listing_id, payload.status, reason=payload.reason)
 
 
 @router.put(
@@ -424,6 +424,7 @@ async def update_listing(
         category,
         listing_id,
         payload.model_dump(by_alias=False, exclude_unset=True),
+        current_user=current_user,
     )
 
 
@@ -476,13 +477,15 @@ async def upload_listing_media(
     category: AdminListingCategory,
     listing_id: UUID,
     files: list[UploadFile] = File(...),
-    alt_texts: list[str] | None = Form(None),
+    alt_texts: list[str] | str | None = Form(None),
     is_primary: bool = Form(False),
-    sort_orders: list[int] | None = Form(None),
+    sort_orders: list[int] | int | None = Form(None),
     service: MediaService = Depends(get_media_service),
 ):
     _ensure_category_matches_listing(service, category, listing_id)
-    return service.upload_listing_media(listing_id, files, alt_texts, is_primary, sort_orders)
+    norm_alt_texts = [alt_texts] if isinstance(alt_texts, str) else alt_texts
+    norm_sort_orders = [sort_orders] if isinstance(sort_orders, int) else sort_orders
+    return service.upload_listing_media(listing_id, files, norm_alt_texts, is_primary, norm_sort_orders)
 
 
 @router.get(

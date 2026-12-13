@@ -394,7 +394,10 @@ class StayBookingResponse(BaseModel):
     updated_at: datetime = Field(alias="updatedAt")
 
     # Request details resolved from the originating inquiry / parent booking
+    inquiry_id: UUID | None = Field(default=None, alias="inquiryId")
     reference: str | None = None
+    payment_method: str | None = Field(default=None, alias="paymentMethod")
+    payment_status: str | None = Field(default=None, alias="paymentStatus")
     total_amount: Decimal | None = Field(default=None, alias="totalAmount")
     currency: str | None = None
     number_of_guests: int | None = Field(default=None, alias="numberOfGuests")
