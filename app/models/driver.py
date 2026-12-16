@@ -173,7 +173,7 @@ class DriverAvatarSubmission(Base, UUIDMixin, TimestampMixin):
 
     driver_id = Column(UUID(as_uuid=True), ForeignKey("drivers.id", ondelete="CASCADE"), nullable=False, index=True)
     image_url = Column(Text, nullable=False)
-    cloudinary_public_id = Column(String(255), nullable=True)
+    storage_key = Column(String(255), nullable=True)
     # pending | approved | rejected | withdrawn
     status = Column(String(20), nullable=False, default="pending", index=True)
     rejection_reason = Column(Text, nullable=True)

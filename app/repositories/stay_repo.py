@@ -8,7 +8,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.integrations.cloudinary import upload_image
+from app.integrations import storage
 from app.models.destination import Destination
 from app.models.enum import (
     BookingUnit,
@@ -470,7 +470,6 @@ class StayRepository:
 
     def _normalize_media_payload(self, media_items: list[dict], vendor_id: UUID) -> list[dict]:
         normalized: list[dict] = []
-        folder = f"tour-ceylon/vendor-stays/{vendor_id}"
 
         for index, item in enumerate(media_items):
             url = item.get("url")
@@ -486,6 +485,7 @@ class StayRepository:
                 raise ValueError("Unsupported image data URL format")
 
             content_type, encoded = match.groups()
+            content_type = content_type.lower()
             try:
                 file_bytes = base64.b64decode(encoded, validate=True)
             except (binascii.Error, ValueError) as exc:
@@ -496,17 +496,27 @@ class StayRepository:
             if len(file_bytes) > self.MAX_IMAGE_BYTES:
                 raise ValueError("Uploaded image exceeds size limit")
 
-            upload_result = upload_image(file_bytes, folder=folder)
+            ext = content_type.split("/", 1)[-1].lower()
+            ext = {"jpeg": "jpg", "svg+xml": "svg"}.get(ext, ext)
+            key = storage.build_key("vendor-stays", vendor_id, ext)
+            stored = storage.put(file_bytes, key, content_type)
             normalized.append(
                 {
-                    **{key: value for key, value in item.items() if key != "url"},
-                    "url": upload_result["secure_url"],
-                    "cloudinaryPublicId": upload_result["public_id"],
-                    "resourceType": upload_result.get("resource_type", "image"),
-                    "format": upload_result.get("format"),
-                    "width": upload_result.get("width"),
-                    "height": upload_result.get("height"),
-                    "bytes": upload_result.get("bytes", len(file_bytes)),
+                    **{
+                        key_: value
+                        for key_, value in item.items()
+                        # cloudinaryPublicId / cloudinary_public_id: deprecated aliases (vendor portal, legacy rows)
+                        if key_ not in {"url", "storageKey", "cloudinaryPublicId", "cloudinary_public_id"}
+                    },
+                    "url": stored.url,
+                    "storageKey": stored.key,
+                    # Deprecated alias of storageKey, kept for the vendor portal contract.
+                    "cloudinaryPublicId": stored.key,
+                    "resourceType": "image",
+                    "format": stored.format,
+                    "width": stored.width,
+                    "height": stored.height,
+                    "bytes": stored.bytes,
                     "contentType": content_type,
                     "sortOrder": item.get("sortOrder", index),
                 }
@@ -831,12 +841,17 @@ class StayRepository:
         projected_prefix = f"listing-projection/{listing.id}/"
         listing.cover_media_id = None
         for media in list(listing.media_assets or []):
-            if (media.cloudinary_public_id or "").startswith(projected_prefix):
+            if (media.storage_key or "").startswith(projected_prefix):
                 self.db.delete(media)
         self.db.flush()
 
         for index, item in enumerate(property_record.media or []):
-            public_id = item.get("cloudinaryPublicId") or item.get("cloudinary_public_id")
+            public_id = (
+                item.get("storageKey")
+                # Legacy-read fallbacks: deprecated aliases of storageKey (vendor portal, old rows)
+                or item.get("cloudinaryPublicId")
+                or item.get("cloudinary_public_id")
+            )
             url = item.get("url")
             if not public_id or not url:
                 continue
@@ -844,7 +859,7 @@ class StayRepository:
             media = MediaAsset(
                 owner_type=MediaOwnerType.LISTING,
                 owner_id=listing.id,
-                cloudinary_public_id=f"listing-projection/{listing.id}/{public_id}",
+                storage_key=f"listing-projection/{listing.id}/{public_id}",
                 secure_url=url,
                 resource_type=item.get("resourceType") or "image",
                 format=item.get("format"),

@@ -107,12 +107,15 @@ class Settings(BaseSettings):
     INQUIRY_EMAIL: Optional[str] = None  # Email address for booking inquiries
 
     # ---------------------------------------------------
-    # FILE STORAGE (Cloudinary or future)
+    # FILE STORAGE (Cloudflare R2)
     # ---------------------------------------------------
-    CLOUDINARY_CLOUD_NAME: Optional[str] = None
-    CLOUDINARY_API_KEY: Optional[str] = None
-    CLOUDINARY_API_SECRET: Optional[str] = None
-    CLOUDINARY_FOLDER: Optional[str] = "tour-ceylon"
+    # Cloudflare R2 (S3-compatible object storage); all optional until cutover
+    R2_ACCOUNT_ID: Optional[str] = None
+    R2_ACCESS_KEY_ID: Optional[str] = None
+    R2_SECRET_ACCESS_KEY: Optional[str] = None
+    R2_BUCKET: Optional[str] = None
+    R2_PUBLIC_BASE_URL: Optional[str] = None  # e.g. https://media.example.com
+    STORAGE_KEY_PREFIX: str = "tour-ceylon"
 
     # ---------------------------------------------------
     # SECURITY

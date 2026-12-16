@@ -20,6 +20,8 @@ from app.schemas.user_schema import (
 from app.models.enum import UserRole
 from app.models.user import User
 from app.core.auth.clerk import sync_user_metadata_to_clerk
+from app.integrations import storage
+from app.integrations.storage import StorageError
 
 router = APIRouter()
 logger = logging.getLogger("app.users")
@@ -503,6 +505,21 @@ def get_user_role_stats(
 
 _VENDOR_ALLOWED_DOC_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
 _VENDOR_MAX_DOC_BYTES = 10 * 1024 * 1024  # 10 MB
+_VENDOR_DOC_EXTENSIONS = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "application/pdf": "pdf",
+}
+
+
+def _delete_vendor_doc_keys(keys: list[str]) -> None:
+    """Best-effort removal of vendor document objects; never raises."""
+    for key in keys:
+        try:
+            storage.delete(key)
+        except Exception:
+            logger.warning("Failed to clean up vendor document %s", key, exc_info=True)
 
 
 @router.post("/{user_id}/documents", response_model=UserResponse, status_code=status.HTTP_200_OK)
@@ -515,13 +532,11 @@ def upload_vendor_documents(
 ):
     """Upload one or more business verification documents for a vendor user.
 
-    Files are uploaded to Cloudinary and their secure URLs are appended to
+    Files are uploaded to R2 storage and their public URLs are appended to
     ``business_profile["documents"]`` as a list of
-    ``{"url": …, "name": …, "uploaded_at": …}`` objects.
+    ``{"url": …, "storageKey": …, "name": …, "uploaded_at": …}`` objects.
     """
     from datetime import datetime, timezone
-    from app.integrations.cloudinary import upload_document, delete_document, CloudinaryIntegrationError
-    from app.config.settings import settings
 
     # Ensure caller is the vendor themself or an admin
     role_str = str(current_user.role.value if hasattr(current_user.role, "value") else current_user.role).upper()
@@ -540,7 +555,7 @@ def upload_vendor_documents(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="At least one file is required")
 
     # Validate all files before uploading any
-    validated: list[tuple[bytes, str]] = []  # (bytes, filename)
+    validated: list[tuple[bytes, str, str]] = []  # (bytes, filename, content_type)
     for upload in files:
         ct = (upload.content_type or "").split(";")[0].strip().lower()
         if ct not in _VENDOR_ALLOWED_DOC_TYPES:
@@ -570,34 +585,32 @@ def upload_vendor_documents(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"'{upload.filename}': file content does not match a valid JPEG, PNG, WebP, or PDF.",
             )
-        validated.append((file_bytes, upload.filename or "document"))
+        validated.append((file_bytes, upload.filename or "document", ct))
 
-    # Upload to Cloudinary
-    base_folder = (settings.CLOUDINARY_FOLDER or "tour-ceylon").strip("/")
-    doc_folder = f"{base_folder}/vendors/{user_id}"
-    uploaded_public_ids: list[str] = []
+    # Upload to R2 storage
+    uploaded_keys: list[str] = []
     new_doc_entries: list[dict] = []
 
     try:
-        for file_bytes, filename in validated:
-            result = upload_document(file_bytes, folder=doc_folder)
-            uploaded_public_ids.append(result["public_id"])
+        for file_bytes, filename, ct in validated:
+            key = storage.build_key("vendor-docs", user_id, _VENDOR_DOC_EXTENSIONS.get(ct, "bin"))
+            stored = storage.put(file_bytes, key, ct)
+            uploaded_keys.append(stored.key)
             new_doc_entries.append({
-                "url": result["secure_url"],
+                "url": stored.url,
+                "storageKey": stored.key,
                 "name": filename,
                 "uploaded_at": datetime.now(timezone.utc).isoformat(),
             })
-    except CloudinaryIntegrationError as exc:
-        # Cleanup any already-uploaded assets
-        for pid in uploaded_public_ids:
-            try:
-                delete_document(pid)
-            except CloudinaryIntegrationError:
-                pass
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to upload document to Cloudinary: {exc}",
-        ) from exc
+    except Exception as exc:
+        # Cleanup any already-uploaded objects, then surface the original failure
+        _delete_vendor_doc_keys(uploaded_keys)
+        if isinstance(exc, StorageError):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to upload document to storage: {exc}",
+            ) from exc
+        raise
 
     # Persist URLs into business_profile["documents"]
     try:
@@ -608,18 +621,19 @@ def upload_vendor_documents(
         user.business_profile = existing_profile
         db.add(user)
         db.commit()
-        db.refresh(user)
     except Exception as exc:
         db.rollback()
-        # Cleanup uploaded Cloudinary assets since DB write failed
-        for pid in uploaded_public_ids:
-            try:
-                delete_document(pid)
-            except CloudinaryIntegrationError:
-                pass
+        # Cleanup uploaded objects since DB write failed
+        _delete_vendor_doc_keys(uploaded_keys)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to save document metadata",
         ) from exc
+
+    # The commit succeeded: stored objects are now referenced, so never clean them up.
+    try:
+        db.refresh(user)
+    except Exception:
+        logger.warning("Failed to refresh user %s after document upload", user_id, exc_info=True)
 
     return user

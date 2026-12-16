@@ -1,6 +1,6 @@
 # tour-ceylon-server
 
-FastAPI backend for Travel Ready Tours: listings, bookings, transfers, drivers, vendor and admin APIs, and online payments (PayHere). It talks to Postgres (Supabase), Clerk, Cloudinary, SMTP, and Geoapify/Google Maps. The traveler site (`tour-ceylon-client`) and the admin/vendor portal call this API.
+FastAPI backend for Travel Ready Tours: listings, bookings, transfers, drivers, vendor and admin APIs, and online payments (PayHere). It talks to Postgres (Supabase), Clerk, Cloudflare R2 (file storage), SMTP, and Geoapify/Google Maps. The traveler site (`tour-ceylon-client`) and the admin/vendor portal call this API.
 
 ## Run locally
 
@@ -24,6 +24,23 @@ Notes for `.env`:
 - `CLERK_JWT_PUBLIC_KEY` is a PEM key written on one line with `\n` for line breaks.
 - The Google Maps key is the variable `google-api` (with a hyphen).
 - `ADDITIONAL_CORS_ORIGINS` is a JSON list, for example `["https://www.example.com","https://admin.example.com"]`.
+
+## Storage
+
+Uploads (stay images, driver and vendor documents, avatars) go to Cloudflare R2 through `app/integrations/storage.py`. Settings:
+- `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`: the R2 API credentials.
+- `R2_BUCKET`: the bucket name.
+- `R2_PUBLIC_BASE_URL`: the public bucket or custom-domain URL, with no trailing slash. Stored URLs are `{R2_PUBLIC_BASE_URL}/{key}`.
+- `STORAGE_KEY_PREFIX`: the first part of every object key (default `tour-ceylon`).
+
+Objects are stored under `{STORAGE_KEY_PREFIX}/<folder>/.../<file>`, and the database keeps that key in `storage_key`. Assets that existed before the move are copied into the bucket by hand, keeping the same keys. Then rewrite the stored URLs:
+
+```bash
+python scripts/storage/census.py                          # list columns still holding old URLs
+python scripts/storage/rewrite_urls.py                    # dry run (default), changes nothing
+python scripts/storage/rewrite_urls.py --apply --yes      # write the changes
+python scripts/storage/census.py --fail-if-found          # verify: exits 1 if any old URL is left
+```
 
 ## Deploy on a VPS with Docker Compose
 
@@ -52,7 +69,7 @@ nano .env
 ```
 
 Fill in `.env`. For a production server set at least:
-- `DATABASE_URL`, the Clerk and Supabase keys, SMTP, Cloudinary and map keys.
+- `DATABASE_URL`, the Clerk and Supabase keys, SMTP, the `R2_*` storage settings and map keys.
 - `SECRET_KEY`: a long random value (`openssl rand -hex 32`). The server refuses to start with online payments in production while it is left at the default, because it signs the emailed payment links.
 - `CLIENT_APP_URL`: the address of the **customer** site. Payment links in emails open `<CLIENT_APP_URL>/pay/<code>`.
 - `PUBLIC_API_URL=https://api.example.com`, the public address from step 3.

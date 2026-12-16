@@ -259,8 +259,8 @@ def test_driver_signup(client, stub_service):
 def test_driver_signup_with_uploaded_files(client, stub_service):
     """Test driver signup with actual in-memory file uploads.
 
-    The stub DriverService is swapped in, so no real Cloudinary call happens.
-    We patch upload_document inside the endpoint to return a fake result, then
+    The stub DriverService is swapped in, so no real storage call happens.
+    We patch storage.put inside the endpoint to return a fake result, then
     verify the multipart parsing works end-to-end and the stub returns 201.
     """
     import io
@@ -282,18 +282,21 @@ def test_driver_signup_with_uploaded_files(client, stub_service):
         "luggage_capacities": f'[{{"luggage_size_type_id": "{luggage_id}", "quantity": 1}}]',
     }
 
-    fake_cloudinary_result = {
-        "secure_url": "https://res.cloudinary.com/demo/image/upload/sample.png",
-        "public_id": "tour-ceylon/drivers/nimal/sample",
-    }
+    from app.integrations.storage import StoredObject
+    fake_stored = StoredObject(
+        key="tour-ceylon/driver-docs/nimal/sample.png",
+        url="https://cdn.example.com/tour-ceylon/driver-docs/nimal/sample.png",
+        bytes=28, width=None, height=None, format="png", content_type="image/png",
+    )
 
-    # Patch upload_document so no real Cloudinary call is made.
+    # Patch storage.put so no real R2 call is made.
     # We also patch _validate_doc_file to return the raw bytes regardless of content-type
     # so the starlette TestClient's octet-stream default doesn't trigger a 422.
     def _fake_validate(upload, field_name):
         return upload.file.read() or b"x"
 
-    with mock.patch("app.integrations.cloudinary.upload_document", return_value=fake_cloudinary_result), \
+    with mock.patch("app.api.v1.auth.storage.put", return_value=fake_stored), \
+         mock.patch("app.api.v1.auth.storage.build_key", return_value="tour-ceylon/driver-docs/nimal/sample.png"), \
          mock.patch("app.api.v1.auth._validate_doc_file", side_effect=_fake_validate):
         res = client.post(
             "/auth/driver/signup",
@@ -353,5 +356,5 @@ def test_vendor_document_upload(client):
     # so we test the schema/routing by checking it is reachable (404 for unknown user is fine).
     files = {"files": ("biz_reg.pdf", io.BytesIO(tiny_pdf_bytes), "application/pdf")}
     res = client.post(f"/users/{user_id}/documents", files=files)
-    # 404 (user not found in stub DB) or 200/502 (real DB / Cloudinary) are all valid
+    # 404 (user not found in stub DB) or 200/502 (real DB / storage) are all valid
     assert res.status_code in (200, 404, 502), f"Unexpected status: {res.status_code} — {res.text}"
