@@ -1,22 +1,23 @@
 import logging
+from typing import Optional
 from uuid import UUID
 
 from fastapi import HTTPException, status
+from sqlalchemy.orm import Session, selectinload
 
-from app.integrations.supabase_client import get_supabase_client, get_supabase_rls_client
-
+from app.models.enum import ListingType
+from app.models.listing import Listing
+from app.models.wishlist import Wishlist
 
 VALID_ITEM_TYPES = {"tour_package", "destination"}
-ITEM_TABLE_BY_TYPE = {
-    "tour_package": "Packages",
-    "destination": "Listings",
-}
 logger = logging.getLogger("app.wishlist")
 
 
-def _as_uuid_str(value: str, field_name: str) -> str:
+def _as_uuid(value: UUID | str, field_name: str) -> UUID:
+    if isinstance(value, UUID):
+        return value
     try:
-        return str(UUID(str(value)))
+        return UUID(str(value))
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -34,90 +35,99 @@ def _validate_item_type(item_type: str) -> str:
     return normalized
 
 
-def _resolve_client(user_id: str, supabase_access_token: str | None):
-    if supabase_access_token:
-        return get_supabase_client(user_access_token=supabase_access_token)
-    return get_supabase_rls_client(user_id)
+def _resolve_cover_url(listing: Listing) -> Optional[str]:
+    if listing.cover_media and getattr(listing.cover_media, "url", None):
+        return listing.cover_media.url
+    for asset in getattr(listing, "media_assets", None) or []:
+        url = getattr(asset, "url", None)
+        if url:
+            return url
+    for item in getattr(listing, "media", None) or []:
+        url = getattr(item, "url", None)
+        if url:
+            return url
+    return None
 
 
-def _ensure_item_exists(item_id: str, item_type: str, user_id: str, supabase_access_token: str | None) -> None:
-    table_name = ITEM_TABLE_BY_TYPE[item_type]
-    res = (
-        _resolve_client(user_id, supabase_access_token)
-        .table(table_name)
-        .select("id")
-        .eq("id", item_id)
-        .limit(1)
-        .execute()
-    )
-    if not res.data:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"{item_type} item not found",
-        )
+def _resolve_base_price(listing: Listing) -> Optional[float]:
+    prices: list[float] = []
+    for variant in getattr(listing, "variants", None) or []:
+        raw = getattr(variant, "base_price", None)
+        if raw is not None:
+            try:
+                val = float(raw)
+                if val > 0:
+                    prices.append(val)
+            except (TypeError, ValueError):
+                pass
+    return min(prices) if prices else None
+
+
+def _serialize_listing(listing: Listing) -> dict:
+    listing_type_val = getattr(listing.listing_type, "value", str(listing.listing_type))
+    currency_val = getattr(listing.base_currency, "value", str(listing.base_currency or "LKR"))
+    cover_url = _resolve_cover_url(listing)
+    base_price = _resolve_base_price(listing)
+
+    return {
+        "id": str(listing.id),
+        "title": listing.title,
+        "name": listing.title,
+        "slug": listing.slug,
+        "listing_type": listing_type_val,
+        "category": listing_type_val,
+        "summary": listing.description,
+        "base_currency": currency_val,
+        "currency": currency_val,
+        "base_price": base_price,
+        "price": base_price,
+        "cover_image": cover_url,
+        "image": cover_url,
+    }
 
 
 def toggle_wishlist(
-    user_id: str,
-    item_id: str,
+    db: Session,
+    user_id: UUID | str,
+    item_id: UUID | str,
     item_type: str,
-    supabase_access_token: str | None = None,
 ) -> dict:
-    validated_user_id = _as_uuid_str(user_id, "user_id")
-    validated_item_id = _as_uuid_str(item_id, "item_id")
+    validated_user_id = _as_uuid(user_id, "user_id")
+    validated_item_id = _as_uuid(item_id, "item_id")
     validated_item_type = _validate_item_type(item_type)
-    _ensure_item_exists(
-        validated_item_id,
-        validated_item_type,
-        validated_user_id,
-        supabase_access_token,
-    )
 
-    client = _resolve_client(validated_user_id, supabase_access_token)
+    listing = db.query(Listing.id).filter(Listing.id == validated_item_id).first()
+    if listing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"{validated_item_type} item not found",
+        )
 
     existing = (
-        client
-        .table("wishlists")
-        .select("id")
-        .eq("user_id", validated_user_id)
-        .eq("item_id", validated_item_id)
-        .eq("item_type", validated_item_type)
-        .limit(1)
-        .execute()
+        db.query(Wishlist)
+        .filter(
+            Wishlist.user_id == validated_user_id,
+            Wishlist.listing_id == validated_item_id,
+        )
+        .first()
     )
 
-    if existing.data:
-        (
-            client
-            .table("wishlists")
-            .delete()
-            .eq("user_id", validated_user_id)
-            .eq("item_id", validated_item_id)
-            .eq("item_type", validated_item_type)
-            .execute()
-        )
+    if existing is not None:
+        db.delete(existing)
+        db.commit()
         logger.info(
-            "wishlist.removed user_id=%s item_id=%s item_type=%s",
+            "wishlist.removed user_id=%s listing_id=%s item_type=%s",
             validated_user_id,
             validated_item_id,
             validated_item_type,
         )
         return {"status": "removed"}
 
-    (
-        client
-        .table("wishlists")
-        .insert(
-            {
-                "user_id": validated_user_id,
-                "item_id": validated_item_id,
-                "item_type": validated_item_type,
-            }
-        )
-        .execute()
-    )
+    row = Wishlist(user_id=validated_user_id, listing_id=validated_item_id)
+    db.add(row)
+    db.commit()
     logger.info(
-        "wishlist.added user_id=%s item_id=%s item_type=%s",
+        "wishlist.added user_id=%s listing_id=%s item_type=%s",
         validated_user_id,
         validated_item_id,
         validated_item_type,
@@ -126,75 +136,54 @@ def toggle_wishlist(
 
 
 def is_wishlisted(
-    user_id: str,
-    item_id: str,
+    db: Session,
+    user_id: UUID | str,
+    item_id: UUID | str,
     item_type: str,
-    supabase_access_token: str | None = None,
 ) -> bool:
-    validated_user_id = _as_uuid_str(user_id, "user_id")
-    validated_item_id = _as_uuid_str(item_id, "item_id")
-    validated_item_type = _validate_item_type(item_type)
+    validated_user_id = _as_uuid(user_id, "user_id")
+    validated_item_id = _as_uuid(item_id, "item_id")
+    _validate_item_type(item_type)
 
-    client = _resolve_client(validated_user_id, supabase_access_token)
-    res = (
-        client
-        .table("wishlists")
-        .select("id")
-        .eq("user_id", validated_user_id)
-        .eq("item_id", validated_item_id)
-        .eq("item_type", validated_item_type)
-        .limit(1)
-        .execute()
-    )
-    return bool(res.data)
-
-
-def get_wishlist(user_id: str, supabase_access_token: str | None = None) -> list[dict]:
-    validated_user_id = _as_uuid_str(user_id, "user_id")
-    client = _resolve_client(validated_user_id, supabase_access_token)
-    res = (
-        client
-        .table("wishlists")
-        .select("*")
-        .eq("user_id", validated_user_id)
-        .order("created_at", desc=True)
-        .execute()
-    )
-    return res.data or []
-
-
-def get_full_wishlist(user_id: str, supabase_access_token: str | None = None) -> dict:
-    validated_user_id = _as_uuid_str(user_id, "user_id")
-    wishlist = get_wishlist(validated_user_id, supabase_access_token=supabase_access_token)
-    package_ids = [item["item_id"] for item in wishlist if item["item_type"] == "tour_package"]
-    destination_ids = [item["item_id"] for item in wishlist if item["item_type"] == "destination"]
-
-    packages = []
-    destinations = []
-
-    client = _resolve_client(validated_user_id, supabase_access_token)
-
-    if package_ids:
-        packages = (
-            client
-            .table("Packages")
-            .select("*")
-            .in_("id", package_ids)
-            .execute()
-            .data
-            or []
+    row = (
+        db.query(Wishlist.id)
+        .filter(
+            Wishlist.user_id == validated_user_id,
+            Wishlist.listing_id == validated_item_id,
         )
+        .first()
+    )
+    return row is not None
 
-    if destination_ids:
-        destinations = (
-            client
-            .table("Listings")
-            .select("*")
-            .in_("id", destination_ids)
-            .execute()
-            .data
-            or []
+
+def get_full_wishlist(db: Session, user_id: UUID | str) -> dict:
+    validated_user_id = _as_uuid(user_id, "user_id")
+
+    rows = (
+        db.query(Wishlist)
+        .options(
+            selectinload(Wishlist.listing).selectinload(Listing.cover_media),
+            selectinload(Wishlist.listing).selectinload(Listing.media_assets),
+            selectinload(Wishlist.listing).selectinload(Listing.media),
+            selectinload(Wishlist.listing).selectinload(Listing.variants),
         )
+        .filter(Wishlist.user_id == validated_user_id)
+        .order_by(Wishlist.created_at.desc())
+        .all()
+    )
+
+    packages: list[dict] = []
+    destinations: list[dict] = []
+
+    for row in rows:
+        listing = row.listing
+        if listing is None:
+            continue
+        serialized = _serialize_listing(listing)
+        if listing.listing_type == ListingType.TOUR:
+            packages.append(serialized)
+        else:
+            destinations.append(serialized)
 
     return {
         "packages": packages,

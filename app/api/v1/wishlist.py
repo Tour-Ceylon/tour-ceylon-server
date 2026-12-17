@@ -1,9 +1,11 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy.orm import Session
 
-from app.api.deps import AuthContext, get_auth_context
+from app.api.deps import get_current_user, get_db
 from app.core.rate_limit import enforce_wishlist_toggle_rate_limit
+from app.models.user import User
 from app.schemas.wishlist_schema import (
     FullWishlistResponse,
     WishlistItemType,
@@ -19,24 +21,26 @@ router = APIRouter()
 @router.post("/toggle", response_model=WishlistToggleResponse)
 def toggle(
     payload: WishlistToggleRequest,
-    auth_context: AuthContext = Depends(get_auth_context),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    enforce_wishlist_toggle_rate_limit(auth_context.user_id)
+    enforce_wishlist_toggle_rate_limit(current_user.id)
     return toggle_wishlist(
-        user_id=str(auth_context.user_id),
-        item_id=str(payload.item_id),
+        db=db,
+        user_id=current_user.id,
+        item_id=payload.item_id,
         item_type=payload.item_type.value,
-        supabase_access_token=auth_context.supabase_access_token,
     )
 
 
 @router.get("", response_model=FullWishlistResponse)
 def get(
-    auth_context: AuthContext = Depends(get_auth_context),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     return get_full_wishlist(
-        user_id=str(auth_context.user_id),
-        supabase_access_token=auth_context.supabase_access_token,
+        db=db,
+        user_id=current_user.id,
     )
 
 
@@ -44,13 +48,14 @@ def get(
 def get_status(
     item_id: UUID = Query(...),
     item_type: WishlistItemType = Query(...),
-    auth_context: AuthContext = Depends(get_auth_context),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     return {
         "is_wishlisted": is_wishlisted(
-            user_id=str(auth_context.user_id),
-            item_id=str(item_id),
+            db=db,
+            user_id=current_user.id,
+            item_id=item_id,
             item_type=item_type.value,
-            supabase_access_token=auth_context.supabase_access_token,
         )
     }

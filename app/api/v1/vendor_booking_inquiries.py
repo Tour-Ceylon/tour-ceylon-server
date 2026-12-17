@@ -1,9 +1,10 @@
 import math
 import logging
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -371,10 +372,23 @@ def collect_onsite_payment(
 @router.post("/{inquiry_id}/no-show", response_model=Dict[str, Any])
 def mark_booking_no_show(
     inquiry_id: UUID,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Mark a confirmed Pay-at-Property booking as Guest No-Show (cancels booking, 0% commission owed)."""
+    """Mark a confirmed Pay-at-Property booking as Guest No-Show (Booking.com-standard guards).
+
+    - Only allowed for confirmed Pay-at-Property bookings not yet marked paid / commission-billed.
+    - Reporting window: opens on check-in / service start date (Sri Lanka local date) and closes
+      48 hours after check-out / service end date.
+    - Records an audit trail in internal_notes, cancels the booking & releases inventory, and
+      immediately emails the guest to verify they did not arrive (catching fraudulent reports).
+    """
+    from app.integrations.email_provider import email_provider
+    from app.models.booking import Booking
+    from app.models.enum import PaymentTransactionStatus
+    from app.services import vendor_finance_service
+
     inq = db.query(BookingInquiry).filter(BookingInquiry.id == inquiry_id).first()
     if not inq:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking inquiry not found")
@@ -387,12 +401,93 @@ def mark_booking_no_show(
             detail="Online paid bookings cannot be marked as unpaid no-show. Use Cancel instead.",
         )
 
+    if inq.status == InquiryStatus.CANCELLED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This booking is already cancelled.",
+        )
+
+    if inq.status not in (InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only confirmed Pay-at-Property bookings can be marked as No-Show.",
+        )
+
+    # Block if commission was already recorded or linked booking is already marked paid.
+    already_paid = vendor_finance_service.has_onsite_commission_billed(db, inq.id)
+    if not already_paid and getattr(inq, "booking_id", None):
+        linked_booking = db.get(Booking, inq.booking_id)
+        if linked_booking is not None and linked_booking.payment_status == PaymentTransactionStatus.SUCCEEDED:
+            already_paid = True
+    if already_paid:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This booking has already been marked paid or commission-billed. Contact support if an adjustment is needed.",
+        )
+
+    now_utc = datetime.now(timezone.utc)
+    today_sl = (now_utc + vendor_finance_service.SRI_LANKA_UTC_OFFSET).date()
+    start_date, end_date, deadline_utc = vendor_finance_service.get_no_show_window(db, inq)
+
+    if start_date is not None and today_sl < start_date:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"No-Show can only be reported starting on the check-in / service date "
+                f"({start_date.isoformat()}). Use Cancel/Reject if cancelling beforehand."
+            ),
+        )
+
+    if deadline_utc is not None and now_utc > deadline_utc and not is_admin_user(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"The 48-hour post-checkout No-Show reporting window closed on "
+                f"{deadline_utc.strftime('%Y-%m-%d %H:%M UTC')}. Contact Travel Ready Tours support to dispute this booking."
+            ),
+        )
+
+    # Append audit trail entry before cancelling.
+    actor_label = current_user.email or str(current_user.id)
+    audit_line = f"[NO-SHOW reported by {actor_label} on {now_utc.strftime('%Y-%m-%d %H:%M UTC')}]"
+    existing_notes = (inq.internal_notes or "").strip()
+    inq.internal_notes = f"{existing_notes}\n{audit_line}".strip() if existing_notes else audit_line
+
     service = BookingInquiryService(db)
     service.transition_status(inq, InquiryStatus.CANCELLED)
     db.refresh(inq)
+
+    # Queue non-blocking guest verification email so a real guest can flag false no-show claims.
+    guest_email = (inq.email or "").strip()
+    if guest_email:
+        guest_name = f"{inq.first_name or ''} {inq.last_name or ''}".strip() or "Valued Guest"
+        cart_items = inq.cart_items or []
+        first_title = next(
+            (str(item.get("title")).strip() for item in cart_items if isinstance(item, dict) and item.get("title")),
+            "your reservation",
+        )
+        if start_date and end_date and end_date != start_date:
+            service_dates = f"{start_date.isoformat()} to {end_date.isoformat()}"
+        elif start_date:
+            service_dates = start_date.isoformat()
+        else:
+            service_dates = "Scheduled booking dates"
+        currency_code = str(getattr(inq.currency, "value", inq.currency) or "LKR").upper()
+        total_display = f"{currency_code} {float(inq.total or 0):,.2f}"
+        background_tasks.add_task(
+            email_provider.send_guest_no_show_alert,
+            guest_email=guest_email,
+            guest_name=guest_name,
+            booking_reference=inq.reference,
+            listing_title=first_title,
+            service_dates=service_dates,
+            total_display=total_display,
+        )
+
     return {
         "id": str(inq.id),
         "reference": inq.reference,
         "status": getattr(inq.status, "value", str(inq.status)).lower(),
-        "message": "Booking marked as No-Show (0% commission charged).",
+        "guestNotified": bool(guest_email),
+        "message": "Booking marked as No-Show (0% commission charged). A verification email has been sent to the guest.",
     }

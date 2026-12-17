@@ -209,7 +209,19 @@ def release_stale_holds(
         BookingInquiryService(db).release_abandoned_online_inquiries(ttl_minutes=30)
     except Exception as exc:
         logger.warning("Abandoned checkout sweeper error: %s", exc)
-    return HoldReleaseResult(released=len(notices), references=[n.booking_reference for n in notices])
+    auto_billed_refs: list[str] = []
+    try:
+        from app.services import vendor_finance_service
+
+        auto_billed_refs = vendor_finance_service.auto_bill_completed_pay_at_property_bookings(db)
+    except Exception as exc:
+        logger.warning("Auto-bill Pay-at-Property sweeper error: %s", exc)
+    return HoldReleaseResult(
+        released=len(notices),
+        references=[n.booking_reference for n in notices],
+        auto_billed_onsite=len(auto_billed_refs),
+        auto_billed_references=auto_billed_refs,
+    )
 
 
 @router.get("/{payment_id}/status", response_model=PaymentStatusResponse)
@@ -252,4 +264,16 @@ def sweep_stale_holds(
         abandoned_released = BookingInquiryService(db).release_abandoned_online_inquiries(ttl_minutes=30)
     except Exception as exc:
         logger.warning("Abandoned checkout sweeper error: %s", exc)
-    return {"released_count": len(notices), "abandoned_released": abandoned_released}
+    auto_billed_refs: list[str] = []
+    try:
+        from app.services import vendor_finance_service
+
+        auto_billed_refs = vendor_finance_service.auto_bill_completed_pay_at_property_bookings(db)
+    except Exception as exc:
+        logger.warning("Auto-bill Pay-at-Property sweeper error: %s", exc)
+    return {
+        "released_count": len(notices),
+        "abandoned_released": abandoned_released,
+        "auto_billed_onsite": len(auto_billed_refs),
+        "auto_billed_references": auto_billed_refs,
+    }

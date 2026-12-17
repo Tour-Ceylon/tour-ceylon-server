@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from functools import lru_cache
+from typing import Literal
+from uuid import UUID
 
 from app.config.settings import settings
 
@@ -47,6 +50,9 @@ def upload_image(file_bytes: bytes, folder: str, public_id: str | None = None) -
         "resource_type": "image",
         "overwrite": False,
         "secure": True,
+        "transformation": [
+            {"width": 1920, "crop": "limit", "quality": "auto:good"},
+        ],
     }
     if public_id:
         options["public_id"] = public_id
@@ -77,6 +83,26 @@ def delete_image(public_id: str) -> None:
 # ---------------------------------------------------------------------------
 # Document upload helpers (supports PDF + image via resource_type="auto")
 # ---------------------------------------------------------------------------
+
+
+def build_finance_slip_folder(
+    direction: Literal["incoming", "outgoing"],
+    vendor_id: UUID | str,
+    when: datetime | None = None,
+) -> str:
+    """Build a dedicated Cloudinary folder path separating incoming vs outgoing bank slips.
+
+    - incoming: {base}/finance-slips/incoming/{YYYY-MM}/{vendor_id}
+      (vendor bank deposit receipts paying commission to Travel Ready Tours)
+    - outgoing: {base}/finance-slips/outgoing/{YYYY-MM}/{vendor_id}
+      (admin CEFT payout slips proving Travel Ready Tours paid a vendor)
+    """
+    if direction not in ("incoming", "outgoing"):
+        raise ValueError("direction must be 'incoming' or 'outgoing'")
+    base_folder = (settings.CLOUDINARY_FOLDER or "tour-ceylon").strip("/")
+    month_bucket = (when or datetime.now(timezone.utc)).strftime("%Y-%m")
+    safe_vendor = str(vendor_id).strip().replace("/", "_")
+    return f"{base_folder}/finance-slips/{direction}/{month_bucket}/{safe_vendor}"
 
 
 def upload_document(file_bytes: bytes, folder: str, public_id: str | None = None) -> dict:

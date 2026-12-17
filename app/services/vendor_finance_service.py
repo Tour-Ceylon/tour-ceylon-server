@@ -6,12 +6,13 @@ from __future__ import annotations
 import logging
 import uuid
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 from fastapi import HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -20,7 +21,7 @@ from app.models.booking import Booking
 from app.models.bookingInquiry import BookingInquiry
 from app.models.enum import InquiryStatus, PaymentMethod, PaymentTransactionStatus
 from app.models.listing import Listing
-from app.models.stay import StayProperty
+from app.models.stay import StayBooking, StayProperty
 from app.models.user import User
 from app.models.vendor_finance import (
     VendorBankAccount,
@@ -34,6 +35,8 @@ logger = logging.getLogger("app.vendor_finance")
 TWO_DP = Decimal("0.01")
 DEFAULT_COMMISSION_PERCENT = Decimal("15.00")
 ESCROW_HOLD_HOURS_AFTER_START = 24
+NO_SHOW_REPORT_GRACE_HOURS = 48
+SRI_LANKA_UTC_OFFSET = timedelta(hours=5, minutes=30)
 
 
 def _now() -> datetime:
@@ -228,8 +231,10 @@ def record_onsite_collection(
     inquiry: BookingInquiry,
     *,
     collected_amount: Optional[Decimal] = None,
+    auto_billed: bool = False,
 ) -> List[VendorLedgerEntry]:
-    """Vendor/Admin marks a confirmed Pay-at-Property booking as Paid On Site.
+    """Vendor/Admin marks a confirmed Pay-at-Property booking as Paid On Site
+    (or the 48h post-checkout auto-billing sweep records it automatically).
 
     Debits -15% commission from the vendor's ledger (available immediately, so it
     auto-offsets against online payouts or shows as Commission Owed).
@@ -263,6 +268,12 @@ def record_onsite_collection(
             detail="Could not identify the listing vendor for this booking.",
         )
 
+    desc = (
+        f"Auto-billed Pay-at-Property commission for {inquiry.reference} ({fee_pct:.0f}% — 48h post-checkout window elapsed)"
+        if auto_billed
+        else f"On-site payment collected for {inquiry.reference} ({fee_pct:.0f}% platform commission)"
+    )
+
     created: List[VendorLedgerEntry] = []
     for vendor_id, vendor_gross in shares:
         commission_due = -_money(vendor_gross * commission_ratio)
@@ -277,7 +288,7 @@ def record_onsite_collection(
             source_id=inquiry.id,
             booking_reference=inquiry.reference,
             available_at=now,
-            description=f"On-site payment collected for {inquiry.reference} ({fee_pct:.0f}% platform commission)",
+            description=desc,
         )
         row = _insert_ledger_idempotent(db, entry)
         if row is not None:
@@ -292,6 +303,187 @@ def record_onsite_collection(
 
     db.commit()
     return created
+
+
+def _parse_date_value(raw: Any) -> Optional[date]:
+    """Parse date, datetime, or ISO date string (e.g. '2026-12-18' or '2026-12-18T00:00:00Z') to date."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    text = str(raw).strip()
+    if not text:
+        return None
+    # Handle ISO prefixes like '2026-12-18' or '2026-12-18T10:30:00'
+    prefix = text[:10]
+    try:
+        return date.fromisoformat(prefix)
+    except ValueError:
+        return None
+
+
+def get_inquiry_service_window(db: Session, inquiry: BookingInquiry) -> tuple[Optional[date], Optional[date]]:
+    """Resolve the authoritative (start_date, end_date) for a booking inquiry.
+
+    Prefers linked StayBooking dates when present (so vendor date changes are respected),
+    otherwise extracts dates from inquiry.cart_items. Single-day services default end_date = start_date.
+    """
+    starts: List[date] = []
+    ends: List[date] = []
+
+    if getattr(inquiry, "booking_id", None):
+        try:
+            stay_rows = (
+                db.query(StayBooking.check_in_date, StayBooking.check_out_date)
+                .filter(StayBooking.booking_id == inquiry.booking_id)
+                .all()
+            )
+            for ci, co in stay_rows:
+                if ci:
+                    starts.append(ci)
+                if co:
+                    ends.append(co)
+        except Exception as exc:
+            logger.debug("StayBooking date lookup skipped for inquiry %s: %s", inquiry.id, exc)
+
+    if not starts:
+        for item in inquiry.cart_items or []:
+            if not isinstance(item, dict):
+                continue
+            item_start = (
+                _parse_date_value(item.get("check_in_date"))
+                or _parse_date_value(item.get("checkInDate"))
+                or _parse_date_value(item.get("travel_date"))
+                or _parse_date_value(item.get("travelDate"))
+            )
+            item_end = (
+                _parse_date_value(item.get("check_out_date"))
+                or _parse_date_value(item.get("checkOutDate"))
+                or _parse_date_value(item.get("travel_date_end"))
+                or _parse_date_value(item.get("travelDateEnd"))
+            )
+            raw_range = item.get("travel_date_raw") or item.get("travelDateRaw")
+            if isinstance(raw_range, str) and (item_start is None or item_end is None):
+                for sep in (" to ", " - "):
+                    if sep in raw_range:
+                        parts = [p.strip() for p in raw_range.split(sep, 1)]
+                        if item_start is None:
+                            item_start = _parse_date_value(parts[0])
+                        if item_end is None and len(parts) > 1:
+                            item_end = _parse_date_value(parts[1])
+                        break
+                if item_start is None:
+                    item_start = _parse_date_value(raw_range)
+
+            if item_start is not None:
+                starts.append(item_start)
+                ends.append(item_end if item_end is not None and item_end >= item_start else item_start)
+
+    if not starts:
+        return None, None
+    start_date = min(starts)
+    end_date = max(ends) if ends else start_date
+    if end_date < start_date:
+        end_date = start_date
+    return start_date, end_date
+
+
+def get_no_show_window(
+    db: Session,
+    inquiry: BookingInquiry,
+    *,
+    grace_hours: int = NO_SHOW_REPORT_GRACE_HOURS,
+) -> tuple[Optional[date], Optional[date], Optional[datetime]]:
+    """Return (start_date, end_date, deadline_utc) for reporting a Pay-at-Property No-Show.
+
+    The No-Show window opens on start_date (Sri Lanka local date) and closes 48 hours after
+    the end of end_date (end_date + 1 day + grace_hours UTC).
+    """
+    start_date, end_date = get_inquiry_service_window(db, inquiry)
+    if end_date is None:
+        return start_date, None, None
+    end_of_checkout_day_utc = datetime(end_date.year, end_date.month, end_date.day, tzinfo=timezone.utc) + timedelta(days=1)
+    deadline_utc = end_of_checkout_day_utc + timedelta(hours=grace_hours)
+    return start_date, end_date, deadline_utc
+
+
+def has_onsite_commission_billed(db: Session, inquiry_id: UUID) -> bool:
+    """Return True if an onsite_commission_due ledger entry already exists for this inquiry."""
+    row = (
+        db.query(VendorLedgerEntry.id)
+        .filter(
+            VendorLedgerEntry.source_type == "booking_inquiry",
+            VendorLedgerEntry.source_id == inquiry_id,
+            VendorLedgerEntry.entry_type == "onsite_commission_due",
+        )
+        .first()
+    )
+    return row is not None
+
+
+def auto_bill_completed_pay_at_property_bookings(
+    db: Session,
+    *,
+    grace_hours: int = NO_SHOW_REPORT_GRACE_HOURS,
+    now: Optional[datetime] = None,
+) -> List[str]:
+    """Booking.com-style automatic commission billing sweep.
+
+    Any confirmed Pay-at-Property booking whose service end date + 48h grace window has passed
+    without being marked No-Show or Paid On Site is treated as completed and automatically
+    billed the platform commission (-15%) on the vendor ledger (idempotently).
+    """
+    current_now = now if now is not None else _now()
+    if current_now.tzinfo is None:
+        current_now = current_now.replace(tzinfo=timezone.utc)
+
+    candidates = (
+        db.query(BookingInquiry)
+        .filter(
+            BookingInquiry.status.in_([InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING]),
+            func.lower(BookingInquiry.payment_method) == "pay_at_property",
+        )
+        .all()
+    )
+    if not candidates:
+        return []
+
+    candidate_ids = [inq.id for inq in candidates]
+    already_billed_ids = {
+        row[0]
+        for row in db.query(VendorLedgerEntry.source_id)
+        .filter(
+            VendorLedgerEntry.source_type == "booking_inquiry",
+            VendorLedgerEntry.entry_type == "onsite_commission_due",
+            VendorLedgerEntry.source_id.in_(candidate_ids),
+        )
+        .all()
+    }
+
+    billed_refs: List[str] = []
+    for inq in candidates:
+        if inq.id in already_billed_ids:
+            continue
+        _, _, deadline_utc = get_no_show_window(db, inq, grace_hours=grace_hours)
+        if deadline_utc is None or current_now < deadline_utc:
+            continue
+        try:
+            entries = record_onsite_collection(db, inq, auto_billed=True)
+            if entries:
+                stamp = current_now.strftime("%Y-%m-%d %H:%M UTC")
+                audit_line = f"[AUTO-BILLED commission on {stamp}: {grace_hours}h post-checkout No-Show window elapsed]"
+                existing_notes = (inq.internal_notes or "").strip()
+                if audit_line not in existing_notes:
+                    inq.internal_notes = f"{existing_notes}\n{audit_line}".strip() if existing_notes else audit_line
+                    db.commit()
+                billed_refs.append(inq.reference)
+        except Exception as exc:
+            db.rollback()
+            logger.warning("Auto-bill Pay-at-Property failed for %s: %s", inq.reference, exc)
+
+    return billed_refs
 
 
 def get_vendor_balances(db: Session, vendor_id: UUID) -> Dict[str, Dict[str, Any]]:
@@ -428,17 +620,80 @@ def submit_bank_deposit_settlement(
     *,
     currency: str,
     amount: Decimal,
-    bank_reference: str,
+    bank_reference: Optional[str] = None,
+    transfer_date: Optional[str] = None,
     receipt_url: Optional[str] = None,
+    receipt_sha256: Optional[str] = None,
     notes: Optional[str] = None,
 ) -> VendorCommissionSettlement:
-    """Vendor submits a bank deposit reference / receipt for staff verification."""
+    """Vendor submits a bank deposit slip / optional reference for staff verification.
+
+    Guards against reusing old slips via both `receipt_sha256` file fingerprint uniqueness
+    and (when provided) case-insensitive `bank_reference` uniqueness across active/verified receipts.
+    """
+    from sqlalchemy import func
+
     cur = currency.upper()
     pay_amount = _money(amount)
     if pay_amount <= 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Deposit amount must be greater than zero.")
-    if not bank_reference or not bank_reference.strip():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bank transfer reference is required.")
+
+    clean_ref = (bank_reference or "").strip()[:120] or None
+    if not clean_ref and not (receipt_url and receipt_url.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please upload your bank deposit slip (or provide a bank transfer reference).",
+        )
+
+    # Guard 1: reject duplicate bank reference already pending or verified (when provided)
+    if clean_ref:
+        dup_ref = (
+            db.query(VendorCommissionSettlement)
+            .filter(
+                func.lower(VendorCommissionSettlement.bank_reference) == clean_ref.lower(),
+                VendorCommissionSettlement.status.in_(("submitted", "verified", "paid")),
+            )
+            .first()
+        )
+        if dup_ref is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Bank transfer reference '{clean_ref}' was already submitted ({dup_ref.reference}). Please check your transfer reference.",
+            )
+
+    clean_sha256 = (receipt_sha256 or "").strip().lower()[:64] or None
+    if clean_sha256:
+        # Guard 2: reject exact duplicate slip image/PDF already submitted or verified
+        dup_file = (
+            db.query(VendorCommissionSettlement)
+            .filter(
+                VendorCommissionSettlement.receipt_sha256 == clean_sha256,
+                VendorCommissionSettlement.status.in_(("submitted", "verified", "paid")),
+            )
+            .first()
+        )
+        if dup_file is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This exact bank slip file was already submitted under {dup_file.reference}. Please upload the slip for a new deposit.",
+            )
+
+    clean_transfer_date: Optional[str] = None
+    if transfer_date and transfer_date.strip():
+        raw_td = transfer_date.strip()[:16]
+        try:
+            parsed_td = datetime.strptime(raw_td, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Transfer date must be in YYYY-MM-DD format.",
+            )
+        if parsed_td > _now().date() + timedelta(days=1):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Transfer date cannot be in the future.",
+            )
+        clean_transfer_date = raw_td
 
     clean_receipt_url: Optional[str] = None
     if receipt_url and receipt_url.strip():
@@ -457,8 +712,10 @@ def submit_bank_deposit_settlement(
         amount=pay_amount,
         method="bank_deposit",
         status="submitted",
-        bank_reference=bank_reference.strip()[:120],
+        bank_reference=clean_ref,
+        transfer_date=clean_transfer_date,
         receipt_url=clean_receipt_url,
+        receipt_sha256=clean_sha256,
         notes=(notes or "").strip()[:1000] or None,
     )
     db.add(settlement)
@@ -497,9 +754,17 @@ def review_bank_deposit_settlement(
     admin_user: User,
     *,
     approve: bool,
+    verified_amount: Optional[Decimal] = None,
+    bank_reference: Optional[str] = None,
     notes: Optional[str] = None,
 ) -> VendorCommissionSettlement:
-    """Admin verifies (or rejects) a vendor's bank deposit commission receipt."""
+    """Admin verifies (or rejects) a vendor's bank deposit commission receipt.
+
+    Admin may confirm/override `verified_amount` and `bank_reference` from the actual
+    company bank statement; duplicate verified bank references are blocked automatically.
+    """
+    from sqlalchemy import func
+
     settlement = (
         db.query(VendorCommissionSettlement)
         .filter(VendorCommissionSettlement.id == settlement_id)
@@ -522,14 +787,46 @@ def review_bank_deposit_settlement(
         settlement.notes = (f"{settlement.notes}\n[Admin] {notes}" if settlement.notes else f"[Admin] {notes}")[:1000]
 
     if approve:
+        if bank_reference is not None and bank_reference.strip():
+            clean_admin_ref = bank_reference.strip()[:120]
+            dup_ref = (
+                db.query(VendorCommissionSettlement)
+                .filter(
+                    VendorCommissionSettlement.id != settlement.id,
+                    func.lower(VendorCommissionSettlement.bank_reference) == clean_admin_ref.lower(),
+                    VendorCommissionSettlement.status.in_(("submitted", "verified", "paid")),
+                )
+                .first()
+            )
+            if dup_ref is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Bank statement reference '{clean_admin_ref}' is already recorded on {dup_ref.reference}. This may be an old/duplicate slip.",
+                )
+            settlement.bank_reference = clean_admin_ref
+
+        credit_amount = _money(settlement.amount)
+        if verified_amount is not None:
+            adjusted = _money(verified_amount)
+            if adjusted <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Verified bank amount must be greater than zero.",
+                )
+            if adjusted != credit_amount:
+                diff_note = f"[Adjusted from {credit_amount:.2f} to verified bank amount {adjusted:.2f}]"
+                settlement.notes = (f"{settlement.notes}\n{diff_note}" if settlement.notes else diff_note)[:1000]
+                settlement.amount = adjusted
+                credit_amount = adjusted
+
         settlement.status = "verified"
         settlement.paid_at = now
         entry = VendorLedgerEntry(
             vendor_id=settlement.vendor_id,
             currency=settlement.currency.upper(),
             entry_type="commission_settlement_bank",
-            amount=_money(settlement.amount),
-            gross_amount=_money(settlement.amount),
+            amount=credit_amount,
+            gross_amount=credit_amount,
             source_type="vendor_settlement",
             source_id=settlement.id,
             booking_reference=settlement.reference,
@@ -620,6 +917,8 @@ def mark_payout_paid(
     admin_user: User,
     *,
     bank_reference: str,
+    receipt_url: Optional[str] = None,
+    receipt_sha256: Optional[str] = None,
     notes: Optional[str] = None,
 ) -> VendorPayout:
     """Admin marks a payout as paid via CEFT bank transfer and debits the vendor's ledger."""
@@ -637,9 +936,23 @@ def mark_payout_paid(
     if not bank_reference or not bank_reference.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bank transfer reference is required.")
 
+    clean_receipt_url: Optional[str] = None
+    if receipt_url and receipt_url.strip():
+        candidate = receipt_url.strip()[:500]
+        if not candidate.lower().startswith(("https://", "http://")):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Payout slip URL must start with https:// or http://.",
+            )
+        clean_receipt_url = candidate
+
     now = _now()
     payout.status = "paid"
     payout.bank_reference = bank_reference.strip()[:120]
+    if clean_receipt_url:
+        payout.receipt_url = clean_receipt_url
+    if receipt_sha256 and receipt_sha256.strip():
+        payout.receipt_sha256 = receipt_sha256.strip().lower()[:64]
     payout.paid_by = admin_user.id
     payout.paid_at = now
     payout.updated_at = now
