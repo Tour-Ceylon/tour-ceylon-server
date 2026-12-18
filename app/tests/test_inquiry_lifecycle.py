@@ -42,7 +42,7 @@ def _array(_t, _c, **_kw):
     return "JSON"
 
 
-TABLES = ("users", "bookings", "booking_inquiries", "client_notifications", "listings", "stay_properties")
+TABLES = ("users", "bookings", "booking_inquiries", "client_notifications", "listings", "stay_properties", "payments", "payment_events")
 
 
 @pytest.fixture
@@ -178,13 +178,13 @@ def test_customer_cancel_needs_matching_email(db):
     assert "booking_cancelled" in [n.type.value for n in notifications(db)]
 
 
-def test_customer_cannot_cancel_a_confirmed_booking(db):
+def test_customer_can_cancel_a_confirmed_booking(db):
     inquiry = make_inquiry(db)
     service = BookingInquiryService(db)
     service.transition_status(inquiry, InquiryStatus.CONVERTED_TO_BOOKING)
-    with pytest.raises(HTTPException) as err:
-        service.cancel_for_customer(inquiry.reference, "asha@example.com")
-    assert err.value.status_code == 409
+    view = service.cancel_for_customer(inquiry.reference, "asha@example.com")
+    assert view is not None
+    assert view.status == InquiryStatus.CANCELLED
 
 
 def test_public_reference_view_has_no_contact_details(db):

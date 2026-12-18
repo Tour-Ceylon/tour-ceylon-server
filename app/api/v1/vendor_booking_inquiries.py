@@ -1,9 +1,10 @@
 import math
 import logging
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -30,13 +31,74 @@ def is_admin_user(user: User) -> bool:
     return str(role_val).lower() in ("admin", "superadmin")
 
 
+def require_approved_vendor_or_admin(current_user: User = Depends(get_current_user)) -> User:
+    if is_admin_user(current_user):
+        return current_user
+    role_val = getattr(current_user.role, "value", current_user.role)
+    if str(role_val or "").strip().upper() == UserRole.VENDOR.value:
+        if (getattr(current_user, "vendor_status", None) or "").strip().lower() != "approved":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Vendor account must be approved.",
+            )
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Forbidden: Vendor or Admin role required.",
+    )
+
+
+def ensure_single_vendor_scope(db: Session, inq: BookingInquiry, current_user: User) -> None:
+    """Block a single vendor from cancelling, marking no-show, or collecting on-site
+    for a multi-vendor inquiry that contains items owned by another vendor (admins unrestricted).
+    """
+    if is_admin_user(current_user):
+        return
+
+    other_vendor_found = False
+    for item in (inq.cart_items or []):
+        if not isinstance(item, dict):
+            continue
+        raw_lid = item.get("listing_id") or item.get("listingId")
+        if not raw_lid:
+            continue
+        try:
+            lid = UUID(str(raw_lid))
+        except (ValueError, TypeError):
+            continue
+        owner_id = None
+        lst = db.query(Listing.vendor_id).filter(Listing.id == lid).first()
+        if lst and lst[0]:
+            owner_id = lst[0]
+        else:
+            prop = (
+                db.query(StayProperty.vendor_id)
+                .filter((StayProperty.id == lid) | (StayProperty.listing_id == lid))
+                .first()
+            )
+            if prop and prop[0]:
+                owner_id = prop[0]
+        if owner_id is not None and owner_id != current_user.id:
+            other_vendor_found = True
+            break
+
+    if other_vendor_found:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This multi-vendor booking contains items from other partners. "
+                "Please contact Travel Ready Tours support to cancel, report no-show, or collect payment."
+            ),
+        )
+
+
 @router.get("/", response_model=Dict[str, Any])
 def list_vendor_booking_inquiries(
     status_filter: Optional[str] = Query(None, alias="status_filter"),
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db)
 ):
     """
@@ -62,18 +124,27 @@ def list_vendor_booking_inquiries(
     query = db.query(BookingInquiry)
     
     if status_filter and status_filter.lower() != "all":
-        # Map frontend status filter to DB InquiryStatus
-        db_status = status_filter.lower()
+        # Map frontend status filter to valid DB InquiryStatus enum values
+        db_status = status_filter.strip().lower()
         if db_status == "pending":
-            query = query.filter(BookingInquiry.status.in_(["pending_contact", "new", "contacted"]))
+            query = query.filter(
+                BookingInquiry.status.in_([InquiryStatus.PENDING_CONTACT, InquiryStatus.CONTACTED])
+            )
         elif db_status == "confirmed":
-            query = query.filter(BookingInquiry.status == "quoted")
+            query = query.filter(BookingInquiry.status == InquiryStatus.QUOTED)
         elif db_status == "completed":
-            query = query.filter(BookingInquiry.status == "converted_to_booking")
+            query = query.filter(BookingInquiry.status == InquiryStatus.CONVERTED_TO_BOOKING)
         elif db_status == "cancelled":
-            query = query.filter(BookingInquiry.status == "cancelled")
+            query = query.filter(BookingInquiry.status == InquiryStatus.CANCELLED)
         else:
-            query = query.filter(BookingInquiry.status == db_status)
+            try:
+                parsed_status = InquiryStatus(db_status)
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid status filter '{status_filter}'.",
+                )
+            query = query.filter(BookingInquiry.status == parsed_status)
 
     all_inquiries = query.order_by(BookingInquiry.created_at.desc()).all()
 
@@ -144,8 +215,33 @@ def list_vendor_booking_inquiries(
                 "travelDateRaw": display_date,
                 "travelCount": item.get("travel_count") or item.get("travelCount") or 1,
                 "price": float(item.get("price") or 0.0),
-                "baseCurrency": item.get("base_currency") or item.get("baseCurrency") or "USD"
+                "baseCurrency": item.get("base_currency") or item.get("baseCurrency") or "USD",
+                "selectedRooms": item.get("selected_rooms") or item.get("selectedRooms"),
+                "variantId": str(item.get("variant_id") or item.get("variantId")) if (item.get("variant_id") or item.get("variantId")) else None,
+                "variantName": item.get("variant_name") or item.get("variantName"),
+                "bookingUnit": item.get("booking_unit") or item.get("bookingUnit"),
+                "dateChange": item.get("date_change") or item.get("dateChange"),
             })
+
+        # Compute vendor-scoped subtotal/total for multi-vendor carts
+        if not is_admin and len(visible_cart_items) < len(cart_items):
+            from decimal import Decimal
+            from app.services import vendor_finance_service as _vfs
+
+            v_subtotal = sum(
+                (_vfs._compute_cart_item_line_total(ci) for ci in visible_cart_items if isinstance(ci, dict)),
+                Decimal("0"),
+            )
+            v_subtotal = _vfs._money(v_subtotal)
+            v_total = _vfs._money(v_subtotal * Decimal("1.12"))
+            subtotal_val = float(v_subtotal)
+            total_val = float(v_total)
+        else:
+            subtotal_val = float(inq.subtotal or 0.0)
+            total_val = float(inq.total or 0.0)
+
+        currency_str = str(getattr(inq.currency, "value", inq.currency) or "USD")
+        pm_val = getattr(inq.payment_method, "value", inq.payment_method)
 
         filtered_items.append({
             "id": str(inq.id),
@@ -160,9 +256,10 @@ def list_vendor_booking_inquiries(
             "numberOfTravelers": inq.number_of_travelers or 1,
             "specialRequests": inq.special_requests,
             "cartItems": formatted_items,
-            "subtotal": float(inq.subtotal or 0.0),
-            "total": float(inq.total or 0.0),
-            "currency": str(inq.currency or "USD"),
+            "subtotal": subtotal_val,
+            "total": total_val,
+            "currency": currency_str,
+            "paymentMethod": pm_val,
             "paymentStatus": payment_status_by_inquiry.get(inq.id),
             "createdAt": inq.created_at.isoformat() if inq.created_at else "",
             "updatedAt": inq.updated_at.isoformat() if inq.updated_at else ""
@@ -209,7 +306,7 @@ def ensure_can_manage_inquiry(db: Session, inq: BookingInquiry, current_user: Us
 def update_vendor_inquiry_status(
     inquiry_id: UUID,
     payload: StatusUpdatePayload,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db)
 ):
     """Update a booking inquiry status as vendor, provision stay booking unit, and dispatch client confirmation email"""
@@ -239,6 +336,9 @@ def update_vendor_inquiry_status(
         target = InquiryStatus(new_status)
     except ValueError:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown status '{payload.status}'")
+
+    if target == InquiryStatus.CANCELLED:
+        ensure_single_vendor_scope(db, inq, current_user)
 
     service = BookingInquiryService(db)
     was_approved = inq.status in (InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING)
@@ -271,7 +371,7 @@ def update_vendor_inquiry_status(
 @router.post("/{inquiry_id}/payment-link", response_model=Dict[str, Any])
 def send_inquiry_payment_link(
     inquiry_id: UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     """Email the guest a fresh pay link for an approved stay request (for example after the first one expired)."""
@@ -313,7 +413,7 @@ def _notes_response(inq: BookingInquiry) -> Dict[str, Any]:
 @router.get("/{inquiry_id}/internal-notes", response_model=Dict[str, Any])
 def get_internal_notes(
     inquiry_id: UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     """UI-11: staff-only notes on a request (admins, or the vendor who owns it)."""
@@ -328,7 +428,7 @@ def get_internal_notes(
 def save_internal_notes(
     inquiry_id: UUID,
     body: InternalNotesBody,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     inq = db.query(BookingInquiry).filter(BookingInquiry.id == inquiry_id).first()
@@ -346,7 +446,7 @@ def save_internal_notes(
 @router.post("/{inquiry_id}/collect-onsite", response_model=Dict[str, Any])
 def collect_onsite_payment(
     inquiry_id: UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     """Mark a confirmed Pay-at-Property booking as Paid On Site and record -15% commission on the vendor ledger."""
@@ -356,6 +456,7 @@ def collect_onsite_payment(
     if not inq:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking inquiry not found")
     ensure_can_manage_inquiry(db, inq, current_user)
+    ensure_single_vendor_scope(db, inq, current_user)
 
     entries = vendor_finance_service.record_onsite_collection(db, inq)
     return {
@@ -371,14 +472,28 @@ def collect_onsite_payment(
 @router.post("/{inquiry_id}/no-show", response_model=Dict[str, Any])
 def mark_booking_no_show(
     inquiry_id: UUID,
-    current_user: User = Depends(get_current_user),
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
-    """Mark a confirmed Pay-at-Property booking as Guest No-Show (cancels booking, 0% commission owed)."""
+    """Mark a confirmed Pay-at-Property booking as Guest No-Show (Booking.com-standard guards).
+
+    - Only allowed for confirmed Pay-at-Property bookings not yet marked paid / commission-billed.
+    - Reporting window: opens on check-in / service start date (Sri Lanka local date) and closes
+      48 hours after check-out / service end date.
+    - Records an audit trail in internal_notes, cancels the booking & releases inventory, and
+      immediately emails the guest to verify they did not arrive (catching fraudulent reports).
+    """
+    from app.integrations.email_provider import email_provider
+    from app.models.booking import Booking
+    from app.models.enum import PaymentTransactionStatus
+    from app.services import vendor_finance_service
+
     inq = db.query(BookingInquiry).filter(BookingInquiry.id == inquiry_id).first()
     if not inq:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking inquiry not found")
     ensure_can_manage_inquiry(db, inq, current_user)
+    ensure_single_vendor_scope(db, inq, current_user)
 
     pm_val = str(getattr(inq.payment_method, "value", inq.payment_method) or "").lower()
     if pm_val == "online":
@@ -387,12 +502,93 @@ def mark_booking_no_show(
             detail="Online paid bookings cannot be marked as unpaid no-show. Use Cancel instead.",
         )
 
+    if inq.status == InquiryStatus.CANCELLED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This booking is already cancelled.",
+        )
+
+    if inq.status not in (InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only confirmed Pay-at-Property bookings can be marked as No-Show.",
+        )
+
+    # Block if commission was already recorded or linked booking is already marked paid.
+    already_paid = vendor_finance_service.has_onsite_commission_billed(db, inq.id)
+    if not already_paid and getattr(inq, "booking_id", None):
+        linked_booking = db.get(Booking, inq.booking_id)
+        if linked_booking is not None and linked_booking.payment_status == PaymentTransactionStatus.SUCCEEDED:
+            already_paid = True
+    if already_paid:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This booking has already been marked paid or commission-billed. Contact support if an adjustment is needed.",
+        )
+
+    now_utc = datetime.now(timezone.utc)
+    today_sl = (now_utc + vendor_finance_service.SRI_LANKA_UTC_OFFSET).date()
+    start_date, end_date, deadline_utc = vendor_finance_service.get_no_show_window(db, inq)
+
+    if start_date is not None and today_sl < start_date:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"No-Show can only be reported starting on the check-in / service date "
+                f"({start_date.isoformat()}). Use Cancel/Reject if cancelling beforehand."
+            ),
+        )
+
+    if deadline_utc is not None and now_utc > deadline_utc and not is_admin_user(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"The 48-hour post-checkout No-Show reporting window closed on "
+                f"{deadline_utc.strftime('%Y-%m-%d %H:%M UTC')}. Contact Travel Ready Tours support to dispute this booking."
+            ),
+        )
+
+    # Append audit trail entry before cancelling.
+    actor_label = current_user.email or str(current_user.id)
+    audit_line = f"[NO-SHOW reported by {actor_label} on {now_utc.strftime('%Y-%m-%d %H:%M UTC')}]"
+    existing_notes = (inq.internal_notes or "").strip()
+    inq.internal_notes = f"{existing_notes}\n{audit_line}".strip() if existing_notes else audit_line
+
     service = BookingInquiryService(db)
     service.transition_status(inq, InquiryStatus.CANCELLED)
     db.refresh(inq)
+
+    # Queue non-blocking guest verification email so a real guest can flag false no-show claims.
+    guest_email = (inq.email or "").strip()
+    if guest_email:
+        guest_name = f"{inq.first_name or ''} {inq.last_name or ''}".strip() or "Valued Guest"
+        cart_items = inq.cart_items or []
+        first_title = next(
+            (str(item.get("title")).strip() for item in cart_items if isinstance(item, dict) and item.get("title")),
+            "your reservation",
+        )
+        if start_date and end_date and end_date != start_date:
+            service_dates = f"{start_date.isoformat()} to {end_date.isoformat()}"
+        elif start_date:
+            service_dates = start_date.isoformat()
+        else:
+            service_dates = "Scheduled booking dates"
+        currency_code = str(getattr(inq.currency, "value", inq.currency) or "LKR").upper()
+        total_display = f"{currency_code} {float(inq.total or 0):,.2f}"
+        background_tasks.add_task(
+            email_provider.send_guest_no_show_alert,
+            guest_email=guest_email,
+            guest_name=guest_name,
+            booking_reference=inq.reference,
+            listing_title=first_title,
+            service_dates=service_dates,
+            total_display=total_display,
+        )
+
     return {
         "id": str(inq.id),
         "reference": inq.reference,
         "status": getattr(inq.status, "value", str(inq.status)).lower(),
-        "message": "Booking marked as No-Show (0% commission charged).",
+        "guestNotified": bool(guest_email),
+        "message": "Booking marked as No-Show (0% commission charged). A verification email has been sent to the guest.",
     }

@@ -171,8 +171,8 @@ class BookingSearchParams(BaseModel):
     travel_date_to: date | None = None
     min_total_amount: Decimal | None = None
     max_total_amount: Decimal | None = None
-    page: int = 1
-    per_page: int = 20
+    page: int = Field(1, ge=1)
+    per_page: int = Field(20, ge=1, le=100)
 
 
 class BookingStatusUpdate(BaseModel):

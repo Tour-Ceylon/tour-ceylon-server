@@ -192,12 +192,17 @@ async def _verify_clerk_code(email: str, code: str) -> bool:
 @router.post("/verify-username", response_model=AuthResponse)
 async def verify_username(
     request: VerifyUsernameRequest,
+    http_request: Request,
     db: Session = Depends(get_db)
 ):
     """Step 1: Check if user exists in Clerk and local DB"""
+    client_ip = http_request.client.host if http_request.client else "unknown"
+    enforce_otp_rate_limit(client_ip, request.email)
     try:
         result = await verify_username_service(db, request.email)
         return AuthResponse(**result)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Error verifying username: %s", str(e))
         raise HTTPException(

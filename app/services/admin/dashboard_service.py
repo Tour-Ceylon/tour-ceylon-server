@@ -7,6 +7,7 @@ from fastapi import status
 from sqlalchemy.orm import Session
 
 from app.api.errors import AdminAPIError
+from app.core.cache import invalidate_listings_cache
 from app.models.destination import Destination
 from app.models.enum import BookingUnit, CurrencyCode, ListingStatus, ListingType, UserRole
 from app.models.listing import Listing
@@ -34,10 +35,15 @@ class AdminDashboardService:
         self.settings = AdminSettingsRepository(db)
         self.listings = AdminDashboardListingRepository(db)
 
-    def get_snapshot(self, current_user) -> dict:
+    def get_snapshot(self, current_user=None) -> dict:
         started_at = perf_time.perf_counter()
         listing_groups = {"stay": [], "tour": [], "safari": [], "experience": [], "transfer": []}
-        for listing in self.listings.get_all_listings(current_user):
+        all_listings = (
+            self.listings.get_all_listings(current_user)
+            if current_user is not None
+            else self.listings._list_query().order_by(Listing.created_at.desc()).all()
+        )
+        for listing in all_listings:
             category = self.CATEGORY_BY_LISTING_TYPE.get(listing.listing_type)
             if category in listing_groups:
                 listing_groups[category].append(self._build_listing_response(listing))
@@ -207,6 +213,16 @@ class AdminDashboardService:
                     status_code=status.HTTP_403_FORBIDDEN,
                     message="Your vendor account must be approved before creating listings.",
                 )
+            approved_categories = {
+                str(cat).strip().lower()
+                for cat in (getattr(current_user, "approved_categories", None) or [])
+                if str(cat).strip()
+            }
+            if category.lower() not in approved_categories:
+                raise AdminAPIError(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    message=f"Your vendor account is not approved for the '{category}' category.",
+                )
         model_data = self._listing_model_data(category, payload)
         if is_vendor:
             model_data['vendor_id'] = current_user.id
@@ -214,6 +230,7 @@ class AdminDashboardService:
             model_data['status'] = ListingStatus.SUBMITTED
             model_data['is_active'] = False
         listing = self.listings.create_listing(model_data)
+        invalidate_listings_cache()
         return self._build_listing_response(listing)
 
     def update_listing(self, category: str, listing_id: UUID, payload: dict, current_user=None) -> dict:
@@ -237,6 +254,7 @@ class AdminDashboardService:
         updated = self.listings.update_listing(listing_id, listing_updates)
         if updated is None:
             raise self._not_found("Listing not found")
+        invalidate_listings_cache()
         return self._build_listing_response(updated)
 
     def update_listing_status(
@@ -287,27 +305,14 @@ class AdminDashboardService:
 
         # Notify vendor by email when rejected (best-effort, never blocks status change)
         if listing_status == ListingStatus.REJECTED and getattr(listing, "vendor", None) and getattr(listing.vendor, "email", None):
-            try:
-                from app.integrations.email_provider import email_provider
-
-                email_provider.send_email(
-                    to_email=listing.vendor.email,
-                    subject=f"Action Required: Your listing '{listing.title}' needs updates — Travel Ready Tours",
-                    html_content=(
-                        f"<h2>Listing Review Update</h2>"
-                        f"<p>Hi {listing.vendor.full_name or 'Partner'},</p>"
-                        f"<p>Your listing <strong>{listing.title}</strong> was not approved yet. "
-                        f"Please review the feedback from our team, update the listing, and resubmit it for review:</p>"
-                        f"<blockquote style='border-left:4px solid #ef4444;padding:8px 12px;background:#fef2f2;'>"
-                        f"{clean_reason}</blockquote>"
-                        f"<p>Once you save your changes in the Partner Portal, your listing will be marked as <strong>Resubmitted</strong> for priority review.</p>"
-                        f"<p>— Travel Ready Tours Team</p>"
-                    ),
-                )
-            except Exception:
-                pass
+            self.logger.warning(
+                "admin_dashboard.rejection_email_skipped listing_id=%s vendor_email=%s reason=no_generic_send_email_method",
+                listing.id,
+                listing.vendor.email,
+            )
 
         self.db.commit()
+        invalidate_listings_cache()
         return self._build_listing_response(self.listings.get_listing(listing.id))
 
     def delete_listing(self, category: str, listing_id: UUID) -> None:
@@ -326,6 +331,7 @@ class AdminDashboardService:
 
         if not self.listings.delete_listing(listing_id):
             raise self._not_found("Listing not found")
+        invalidate_listings_cache()
 
     def get_settings(self) -> dict:
         settings = self.settings.get_or_create()
@@ -353,9 +359,10 @@ class AdminDashboardService:
             "platformFeePercent": float(updated.platform_fee_percent if updated.platform_fee_percent is not None else 15),
         }
 
-    def reset(self) -> dict:
+    def reset(self, current_user=None) -> dict:
         self.listings.delete_all()
-        return self.get_snapshot()
+        invalidate_listings_cache()
+        return self.get_snapshot(current_user)
 
     def _validate_destination_id(self, destination_id: UUID) -> None:
         if self.db.get(Destination, destination_id) is None:
@@ -476,6 +483,24 @@ class AdminDashboardService:
                 message="destination_id is required",
             )
 
+        raw_status = payload.get("status")
+        mapped_status: ListingStatus | None = None
+        if raw_status is not None:
+            if isinstance(raw_status, ListingStatus):
+                mapped_status = raw_status
+            else:
+                try:
+                    mapped_status = ListingStatus(str(raw_status).strip().lower())
+                except ValueError as exc:
+                    raise AdminAPIError(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        message=f"Invalid listing status: {raw_status}",
+                    ) from exc
+
+        base_currency = payload.get("base_currency")
+        if not partial and base_currency is None:
+            base_currency = CurrencyCode.LKR
+
         model_data = {
             "listing_type": self.LISTING_TYPE_MAP[category],
             "destination_id": destination_id,
@@ -485,15 +510,18 @@ class AdminDashboardService:
             "latitude": payload.get("latitude"),
             "longitude": payload.get("longitude"),
             "is_active": payload.get("is_active"),
-            "base_currency": payload.get("base_currency", CurrencyCode.LKR),
+            "base_currency": base_currency,
         }
+        if mapped_status is not None:
+            model_data["status"] = mapped_status
 
         detail_key = self._detail_key_for_category(category)
         if detail_key in payload and payload[detail_key] is not None:
             model_data[detail_key] = self._normalize_detail_payload(detail_key, payload[detail_key])
         if "variants" in payload and payload["variants"] is not None:
+            variant_currency = base_currency or CurrencyCode.LKR
             model_data["variants"] = [
-                self._normalize_variant_payload(category, variant, model_data["base_currency"])
+                self._normalize_variant_payload(category, variant, variant_currency)
                 for variant in payload["variants"]
             ]
 
@@ -525,8 +553,10 @@ class AdminDashboardService:
     def _normalize_detail_payload(self, detail_key: str, detail_payload: dict) -> dict:
         normalized = dict(detail_payload)
         if detail_key == "hotel_detail":
-            normalized["check_in_time"] = self._parse_time(normalized["check_in_time"])
-            normalized["check_out_time"] = self._parse_time(normalized["check_out_time"])
+            if normalized.get("check_in_time") is not None:
+                normalized["check_in_time"] = self._parse_time(normalized.get("check_in_time"))
+            if normalized.get("check_out_time") is not None:
+                normalized["check_out_time"] = self._parse_time(normalized.get("check_out_time"))
             normalized["amenities"] = list(normalized.get("amenities") or [])
             normalized["languages_spoken"] = list(normalized.get("languages_spoken") or [])
             normalized["meal_plans"] = list(normalized.get("meal_plans") or [])
@@ -748,6 +778,7 @@ class AdminDashboardService:
             "what_to_bring": detail.what_to_bring or [],
             "child_policy": detail.child_policy,
             "accessibility_info": detail.accessibility_info,
+            "pricing_config": detail.pricing_config,
         }
 
     def _build_safari_detail(self, listing: Listing) -> dict | None:

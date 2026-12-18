@@ -323,8 +323,20 @@ class BookingRepository:
         self.db.flush()
 
         for item_payload in item_payloads:
-            traveler_payloads = item_payload.pop("travelers", [])
-            booking_item = BookingItem(booking_id=booking.id, **item_payload)
+            item_copy = dict(item_payload)
+            traveler_payloads = item_copy.pop("travelers", [])
+            item_copy.pop("selected_rooms", None)
+            item_copy.pop("selectedRooms", None)
+            allowed_keys = {
+                "listing_id",
+                "variant_id",
+                "travel_date",
+                "quantity",
+                "unit_price",
+                "total_price",
+            }
+            clean_payload = {k: v for k, v in item_copy.items() if k in allowed_keys}
+            booking_item = BookingItem(booking_id=booking.id, **clean_payload)
             for traveler_payload in traveler_payloads:
                 booking_item.travelers.append(BookingTraveler(**traveler_payload))
             booking.booking_items.append(booking_item)

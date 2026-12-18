@@ -41,9 +41,9 @@ class UserRepository:
             role=user_data.role,
             is_active=user_data.is_active,
             vendor_status=getattr(user_data, "vendor_status", None),
-            approved_categories=getattr(user_data, "approved_categories", []),
+            approved_categories=getattr(user_data, "approved_categories", None) or [],
             company_name=getattr(user_data, "company_name", None),
-            business_profile=getattr(user_data, "business_profile", {})
+            business_profile=getattr(user_data, "business_profile", None) or {}
         )
         self.db.add(db_user)
         self.db.commit()
@@ -85,6 +85,13 @@ class UserRepository:
         
         if search_params.email:
             filters.append(User.email.ilike(f"%{search_params.email}%"))
+
+        if search_params.name:
+            filters.append(User.full_name.ilike(f"%{search_params.name}%"))
+
+        if search_params.query:
+            q = f"%{search_params.query.strip()}%"
+            filters.append(or_(User.full_name.ilike(q), User.email.ilike(q)))
         
         if search_params.role:
             filters.append(User.role == search_params.role)

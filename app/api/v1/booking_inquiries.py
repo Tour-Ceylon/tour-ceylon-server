@@ -228,11 +228,14 @@ def list_my_booking_inquiries(
 
 @router.post("/quote-request", response_model=BookingInquiryResponse, status_code=status.HTTP_201_CREATED)
 def create_quote_request(
+    request: Request,
     data: QuoteRequestCreate,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
     """FLOW-4: a custom-quote request (no cart, no payment). The team follows up by email or phone."""
+    client_ip = request.client.host if request.client else "unknown"
+    enforce_public_booking_rate_limit(client_ip)
     service = get_booking_inquiry_service(db)
     response = service.create_quote_request(data)
     detailed = service.get_inquiry_by_id(response.id)
@@ -289,10 +292,13 @@ def get_booking_inquiry_by_reference(
 @router.post("/reference/{reference}/cancel", response_model=BookingInquiryPublicView, response_model_by_alias=True)
 def cancel_booking_inquiry_by_reference(
     reference: str,
+    request: Request,
     body: InquiryCancelRequest,
     db: Session = Depends(get_db)
 ):
     """FLOW-6: the guest cancels their own request. The email used to book must match."""
+    client_ip = request.client.host if request.client else "unknown"
+    enforce_public_booking_rate_limit(client_ip)
     service = get_booking_inquiry_service(db)
     view = service.cancel_for_customer(reference.strip().upper(), body.email)
     if not view:

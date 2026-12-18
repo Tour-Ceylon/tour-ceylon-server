@@ -1,8 +1,11 @@
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.config.database import get_db
+from app.models.enum import ListingStatus
+from app.models.listing import Listing
 from app.models.user import User
 from app.schemas.stay_schema import (
     StayAvailabilitySearchRequest,
@@ -15,6 +18,7 @@ from app.services.stay_inventory_service import StayInventoryService
 from app.repositories.stay_repo import StayRepository
 
 router = APIRouter()
+logger = logging.getLogger("app.stays")
 
 
 def get_stay_inventory_service(db: Session = Depends(get_db)) -> StayInventoryService:
@@ -29,16 +33,33 @@ def get_stay_by_listing(
     repo = StayRepository(db)
     property_record = repo.get_by_id(listing_id)
     if not property_record:
-        from app.models.listing import Listing
         listing = db.query(Listing).filter(Listing.id == listing_id).first()
         if listing:
+            if listing.status != ListingStatus.PUBLISHED or listing.is_active is not True:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Stay property not found for this listing",
+                )
             try:
                 property_record = repo.create_from_listing(listing.vendor_id, listing_id)
-            except Exception as ex:
-                pass
-                
+            except Exception as exc:
+                logger.warning("Failed to backfill StayProperty for listing_id=%s: %s", listing_id, exc)
+
     if not property_record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stay property not found for this listing")
+
+    linked_listing = db.get(Listing, property_record.listing_id) if property_record.listing_id else None
+    if linked_listing is not None:
+        if linked_listing.status != ListingStatus.PUBLISHED or linked_listing.is_active is not True:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Stay property not found for this listing",
+            )
+    elif str(property_record.status or "").lower() not in {"approved", "published"}:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Stay property not found for this listing",
+        )
     return property_record
 
 
@@ -60,7 +81,7 @@ def create_stay_booking(
     service: StayInventoryService = Depends(get_stay_inventory_service),
 ):
     try:
-        booking = service.create_booking(payload)
+        booking = service.create_booking(payload, user_id=current_user.id)
         return StayBookingResponse.model_validate(booking)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

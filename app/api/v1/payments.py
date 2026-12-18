@@ -37,11 +37,11 @@ def handle_payment_webhook(
 ):
     """
     Legacy unsigned webhook endpoint disabled for security.
-    Live PayHere webhooks are verified at POST /api/v1/payments/webhooks/payhere.
+    Live PayHere webhooks are verified at POST /api/v1/payments/payhere/notify.
     """
     raise HTTPException(
         status_code=status.HTTP_410_GONE,
-        detail="Legacy webhook endpoint disabled. Use /api/v1/payments/webhooks/payhere.",
+        detail="Legacy webhook endpoint disabled. Use /api/v1/payments/payhere/notify.",
     )
 
 
@@ -76,7 +76,21 @@ def get_booking_transactions(
     db: Session = Depends(get_db),
 ):
     """
-    View immutable payment transaction history for a booking (Admin, Vendor, or Booking Tourist).
+    View immutable payment transaction history for a booking (Admin or Booking Owner).
     """
+    from app.models.booking import Booking
+
+    booking = db.get(Booking, booking_id)
+    if booking is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Booking not found",
+        )
+    role_str = str(current_user.role.value if hasattr(current_user.role, "value") else current_user.role).upper()
+    if role_str != UserRole.ADMIN.value and booking.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to view transactions for this booking",
+        )
     service = PaymentService(db)
     return service.get_booking_transactions(booking_id)

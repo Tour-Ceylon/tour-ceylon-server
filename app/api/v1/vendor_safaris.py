@@ -1,8 +1,8 @@
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, and_
 
@@ -121,7 +121,7 @@ def release_safari_block(
     
     db.delete(block)
     db.commit()
-    return {"message": "Block released"}
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{listing_id}/calendar", response_model=SafariCalendarResponse)
@@ -133,19 +133,37 @@ def get_safari_calendar(
     current_user: User = Depends(require_safari_vendor)
 ):
     ensure_safari_access(db, current_user, listing_id)
-    
+    if end_date < start_date:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="endDate must be on or after startDate")
+
     variants = db.query(ListingVariant).filter(
-        ListingVariant.listing_id == listing_id, 
-        ListingVariant.deleted_at == None
+        ListingVariant.listing_id == listing_id,
+        ListingVariant.is_active == True,
     ).all()
 
-    # For now, just return empty entries or block entries.
+    blocks = db.query(ListingBlock).filter(
+        ListingBlock.listing_id == listing_id,
+        ListingBlock.end_date >= start_date,
+        ListingBlock.start_date <= end_date,
+    ).all()
+
+    days: list[date] = []
+    cur = start_date
+    while cur <= end_date:
+        days.append(cur)
+        cur += timedelta(days=1)
+
     entries = []
     for v in variants:
+        variant_blocks = [b for b in blocks if b.variant_id is None or b.variant_id == v.id]
+        variant_entries = []
+        for day in days:
+            is_blocked = any(b.start_date <= day <= b.end_date for b in variant_blocks)
+            variant_entries.append(SafariCalendarEntry(date=day.isoformat(), available=not is_blocked))
         entries.append(SafariVariantCalendar(
             id=v.id,
             name=v.name,
-            entries=[]
+            entries=variant_entries,
         ))
-    
+
     return SafariCalendarResponse(entries=entries)
