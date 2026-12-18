@@ -21,5 +21,5 @@ async def reset_dashboard(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Database reset is permanently disabled in production environments",
         )
-    return service.reset()
+    return service.reset(current_user)
 

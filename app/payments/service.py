@@ -175,6 +175,10 @@ class TransportBookingTarget:
             booking.payment_status = "paid"
             if booking.booking_status == "pending":
                 booking.booking_status = "confirmed"
+        elif status == PaymentStatus.REFUNDED:
+            booking.payment_status = "refunded"
+        elif status == PaymentStatus.PARTIALLY_REFUNDED:
+            booking.payment_status = "partially_refunded"
         elif status == PaymentStatus.CHARGEDBACK:
             booking.payment_status = "chargedback"
         # pending / failed / cancelled leave the booking unpaid so the customer can retry.
@@ -290,7 +294,7 @@ class BookingInquiryTarget:
         if status == PaymentStatus.SUCCEEDED:
             booking.payment_method = PaymentMethod.ONLINE
             booking.payment_status = PaymentTransactionStatus.SUCCEEDED
-        elif status == PaymentStatus.CHARGEDBACK:
+        elif status in (PaymentStatus.REFUNDED, PaymentStatus.CHARGEDBACK):
             booking.payment_status = PaymentTransactionStatus.REFUNDED
 
 
@@ -301,7 +305,13 @@ class VendorSettlementTarget:
 
     def load(self, db: Session, target_id):
         from app.models.vendor_finance import VendorCommissionSettlement
-        return db.get(VendorCommissionSettlement, target_id)
+        settlement = db.get(VendorCommissionSettlement, target_id)
+        if settlement is not None and getattr(settlement, "vendor_id", None):
+            try:
+                settlement._vendor_user = db.get(User, settlement.vendor_id)
+            except Exception:
+                settlement._vendor_user = None
+        return settlement
 
     def authorize(self, settlement, user: Optional[User], reference: Optional[str], email: Optional[str]) -> bool:
         if user is not None and settlement.vendor_id == user.id:
@@ -333,24 +343,45 @@ class VendorSettlementTarget:
     def description(self, settlement) -> str:
         return f"Commission Settlement {settlement.reference}"[:120]
 
+    def _vendor_user(self, settlement) -> Optional[User]:
+        return getattr(settlement, "_vendor_user", None)
+
     def customer(self, settlement) -> CheckoutCustomer:
+        name = self.customer_name(settlement)
+        parts = name.split(" ", 1)
+        user = self._vendor_user(settlement)
+        bp = getattr(user, "business_profile", None) if user is not None else None
+        phone = ""
+        if isinstance(bp, dict):
+            phone = str(bp.get("phone") or bp.get("contact_phone") or "").strip()
+        country = (getattr(user, "country", None) or "").strip() or "Sri Lanka" if user is not None else "Sri Lanka"
         return CheckoutCustomer(
-            first_name="Vendor",
-            last_name="Partner",
-            email="partner@tourceylon.com",
-            phone="0770000000",
+            first_name=parts[0] or "Vendor",
+            last_name=parts[1] if len(parts) > 1 else "Partner",
+            email=self.customer_email(settlement),
+            phone=phone or "0770000000",
             address="Sri Lanka",
             city="Colombo",
-            country="Sri Lanka",
+            country=country,
         )
 
     def reference(self, settlement) -> str:
         return settlement.reference
 
     def customer_name(self, settlement) -> str:
+        user = self._vendor_user(settlement)
+        if user is not None:
+            name = (getattr(user, "full_name", None) or getattr(user, "company_name", None) or "").strip()
+            if name:
+                return name
         return "Vendor Partner"
 
     def customer_email(self, settlement) -> str:
+        user = self._vendor_user(settlement)
+        if user is not None:
+            email = (getattr(user, "email", None) or "").strip()
+            if email:
+                return email
         return "partner@tourceylon.com"
 
     def apply_status(self, db: Session, settlement, status: PaymentStatus) -> None:
@@ -806,6 +837,22 @@ def handle_notification(
             except Exception as ledger_exc:
                 logger.error("Could not record vendor ledger earning for %s: %s", payment.order_id, ledger_exc)
 
+    if (
+        current == PaymentStatus.SUCCEEDED
+        and new == PaymentStatus.CHARGEDBACK
+        and payment.target_type == TargetType.BOOKING_INQUIRY.value
+        and obj is not None
+    ):
+        try:
+            from app.services import vendor_finance_service
+
+            with db.begin_nested():
+                vendor_finance_service.record_online_booking_refund(
+                    db, obj, _two_dp(payment.amount), payment.currency
+                )
+        except Exception as ledger_exc:
+            logger.error("Could not record vendor chargeback reversal for %s: %s", payment.order_id, ledger_exc)
+
     if obj is not None:
         target.apply_status(db, obj, new)
     repo.add_event(
@@ -1064,7 +1111,9 @@ def refund_for_target(
     payment.refunded_at = _now()
     payment.refund_reason = policy_tag
     if is_full:
-        target.apply_status(db, obj, PaymentStatus.CHARGEDBACK)  # marks booking payment_status refunded
+        target.apply_status(db, obj, PaymentStatus.REFUNDED)
+    else:
+        target.apply_status(db, obj, PaymentStatus.PARTIALLY_REFUNDED)
     if payment.target_type == TargetType.BOOKING_INQUIRY.value and obj is not None:
         try:
             from app.services import vendor_finance_service
@@ -1140,7 +1189,13 @@ def release_stale_holds(db: Session, now: Optional[datetime] = None) -> List[Rel
 
         if target.is_closed(obj):
             reason = VoidReason.CANCELLED
-        elif expires_at is not None and expires_at <= now and target.awaiting_confirmation(obj):
+        elif expires_at is not None and expires_at <= now:
+            try:
+                still_waiting = target.awaiting_confirmation(obj, db=db)
+            except TypeError:
+                still_waiting = target.awaiting_confirmation(obj)
+            if not still_waiting:
+                continue
             reason = VoidReason.EXPIRED
         else:
             continue

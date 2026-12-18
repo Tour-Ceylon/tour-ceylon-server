@@ -46,11 +46,11 @@ def _is_flat_unit_line(item) -> bool:
 
 def line_total(item) -> Decimal:
     price = Decimal(str(item.price))
+    if _is_flat_unit_line(item):
+        return _money(price)
     if _is_stay_line(item):
         nights = nights_between(item.travel_date, item.travel_date_end)
         return _money(price * nights)
-    if _is_flat_unit_line(item):
-        return _money(price)
     return _money(price * max(int(item.travel_count or 1), 1))
 
 

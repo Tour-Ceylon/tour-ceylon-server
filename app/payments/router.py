@@ -206,7 +206,8 @@ def release_stale_holds(
     try:
         from app.services.booking_inquiry_service import BookingInquiryService
 
-        BookingInquiryService(db).release_abandoned_online_inquiries(ttl_minutes=30)
+        ttl_minutes = getattr(settings, "ABANDONED_CHECKOUT_TTL_MINUTES", 30)
+        BookingInquiryService(db).release_abandoned_online_inquiries(ttl_minutes=ttl_minutes)
     except Exception as exc:
         logger.warning("Abandoned checkout sweeper error: %s", exc)
     auto_billed_refs: list[str] = []
@@ -259,9 +260,11 @@ def sweep_stale_holds(
         notifications.send_release_notice(notice)
     abandoned_released = 0
     try:
+        from app.config.settings import settings
         from app.services.booking_inquiry_service import BookingInquiryService
 
-        abandoned_released = BookingInquiryService(db).release_abandoned_online_inquiries(ttl_minutes=30)
+        ttl_minutes = getattr(settings, "ABANDONED_CHECKOUT_TTL_MINUTES", 30)
+        abandoned_released = BookingInquiryService(db).release_abandoned_online_inquiries(ttl_minutes=ttl_minutes)
     except Exception as exc:
         logger.warning("Abandoned checkout sweeper error: %s", exc)
     auto_billed_refs: list[str] = []

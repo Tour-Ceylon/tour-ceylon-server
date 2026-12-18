@@ -50,16 +50,55 @@ def _money(val: Decimal | float | int | str) -> Decimal:
 def get_platform_fee_percent(db: Session) -> Decimal:
     """Read configured platform commission % from admin_settings (default 15%)."""
     try:
-        row = db.query(AdminSettings).filter(AdminSettings.setting_key == "platform_fee_percent").first()
-        if row and row.setting_value is not None:
-            raw = row.setting_value
-            val = raw.get("value", raw) if isinstance(raw, dict) else raw
-            pct = _money(val)
+        row = db.query(AdminSettings).first()
+        if row and row.platform_fee_percent is not None:
+            pct = _money(row.platform_fee_percent)
             if Decimal("0") <= pct <= Decimal("50"):
                 return pct
     except Exception as exc:
         logger.warning("Could not read platform_fee_percent, using default 15%%: %s", exc)
     return DEFAULT_COMMISSION_PERCENT
+
+
+_FLAT_BOOKING_UNITS = frozenset({"per_vehicle", "per_group", "per_package"})
+
+
+def _compute_cart_item_line_total(item: dict) -> Decimal:
+    """Compute real line total for a cart item dict (stay nights, flat booking units, or per-traveler)."""
+    from app.payments.pricing import nights_between
+
+    line_price = Decimal(str(item.get("price") or 0))
+    if line_price <= 0:
+        return Decimal("0")
+    raw_unit = item.get("booking_unit") or item.get("bookingUnit")
+    unit_val = str(getattr(raw_unit, "value", raw_unit) or "").lower()
+    if unit_val in _FLAT_BOOKING_UNITS:
+        return _money(line_price)
+    is_stay = bool(
+        item.get("selected_rooms")
+        or item.get("selectedRooms")
+        or item.get("travel_date_end")
+        or item.get("travelDateEnd")
+        or item.get("check_out_date")
+        or item.get("checkOutDate")
+    )
+    if is_stay:
+        start = (
+            item.get("travel_date")
+            or item.get("travelDate")
+            or item.get("check_in_date")
+            or item.get("checkInDate")
+        )
+        end = (
+            item.get("travel_date_end")
+            or item.get("travelDateEnd")
+            or item.get("check_out_date")
+            or item.get("checkOutDate")
+        )
+        nights = nights_between(start, end)
+        return _money(line_price * nights)
+    qty = max(int(Decimal(str(item.get("travel_count") or item.get("travelCount") or 1))), 1)
+    return _money(line_price * qty)
 
 
 def resolve_inquiry_vendor_shares(db: Session, inquiry: BookingInquiry, gross_total: Decimal) -> List[tuple[UUID, Decimal]]:
@@ -93,9 +132,8 @@ def resolve_inquiry_vendor_shares(db: Session, inquiry: BookingInquiry, gross_to
             continue
 
         try:
-            line_price = Decimal(str(item.get("price") or 0))
-            qty = Decimal(str(item.get("travel_count") or item.get("travelCount") or 1))
-            weight = max(Decimal("1"), line_price * qty)
+            computed_line = _compute_cart_item_line_total(item)
+            weight = computed_line if computed_line > 0 else Decimal("1")
         except Exception:
             weight = Decimal("1")
         weights_by_vendor[vendor_id] += weight
@@ -206,18 +244,44 @@ def record_online_booking_refund(
 
     created: List[VendorLedgerEntry] = []
     for vendor_id, vendor_refund_gross in resolve_inquiry_vendor_shares(db, inquiry, _money(refunded_gross_amount)):
-        reversal = -_money(vendor_refund_gross * vendor_ratio)
+        orig = (
+            db.query(VendorLedgerEntry)
+            .filter(
+                VendorLedgerEntry.vendor_id == vendor_id,
+                VendorLedgerEntry.source_type == "booking_inquiry",
+                VendorLedgerEntry.source_id == inquiry.id,
+                VendorLedgerEntry.entry_type == "online_earning",
+            )
+            .first()
+        )
+        effective_fee_pct = (
+            _money(orig.commission_rate)
+            if orig is not None and orig.commission_rate is not None
+            else fee_pct
+        )
+        effective_vendor_ratio = (Decimal("100") - effective_fee_pct) / Decimal("100")
+        reversal = -_money(vendor_refund_gross * effective_vendor_ratio)
+        reversal_available_at = now
+        if orig is not None and orig.available_at is not None:
+            orig_avail = (
+                orig.available_at
+                if orig.available_at.tzinfo
+                else orig.available_at.replace(tzinfo=timezone.utc)
+            )
+            if orig_avail > now:
+                reversal_available_at = orig.available_at
+
         entry = VendorLedgerEntry(
             vendor_id=vendor_id,
             currency=currency.upper(),
             entry_type="refund_reversal",
             amount=reversal,
             gross_amount=vendor_refund_gross,
-            commission_rate=fee_pct,
+            commission_rate=effective_fee_pct,
             source_type="booking_inquiry",
             source_id=inquiry.id,
             booking_reference=inquiry.reference,
-            available_at=now,
+            available_at=reversal_available_at,
             description=f"Refund reversal for booking {inquiry.reference}",
         )
         row = _insert_ledger_idempotent(db, entry)
@@ -511,7 +575,7 @@ def get_vendor_balances(db: Session, vendor_id: UUID) -> Dict[str, Dict[str, Any
         for e in entries:
             amt = _money(e.amount)
             avail_ts = e.available_at if e.available_at.tzinfo else e.available_at.replace(tzinfo=timezone.utc)
-            if e.entry_type == "online_earning" and avail_ts > now:
+            if e.entry_type in ("online_earning", "refund_reversal", "online_refund_reversal") and avail_ts > now:
                 pending_escrow += amt
             else:
                 available_raw += amt
@@ -524,11 +588,18 @@ def get_vendor_balances(db: Session, vendor_id: UUID) -> Dict[str, Dict[str, Any
                 g = _money(e.gross_amount)
                 total_gross += g
                 total_commission += _money(g - amt)
+            elif e.entry_type in ("refund_reversal", "online_refund_reversal") and e.gross_amount is not None:
+                g = _money(e.gross_amount)
+                total_gross -= g
+                total_commission -= _money(g - abs(amt))
             elif e.entry_type == "onsite_commission_due":
                 if e.gross_amount is not None:
                     total_gross += _money(e.gross_amount)
                 total_commission += abs(amt)
 
+        pending_escrow = max(Decimal("0"), _money(pending_escrow))
+        total_gross = max(Decimal("0"), _money(total_gross))
+        total_commission = max(Decimal("0"), _money(total_commission))
         available_for_payout = max(Decimal("0"), _money(available_raw))
         commission_owed = max(Decimal("0"), _money(-available_raw))
 
@@ -1011,7 +1082,7 @@ def get_admin_finance_overview(db: Session) -> Dict[str, Any]:
         b = vc_buckets[key]
         amt = _money(e.amount)
         avail_ts = e.available_at if e.available_at.tzinfo else e.available_at.replace(tzinfo=timezone.utc)
-        if e.entry_type == "online_earning" and avail_ts > now:
+        if e.entry_type in ("online_earning", "refund_reversal", "online_refund_reversal") and avail_ts > now:
             b["pending_escrow"] += amt
         else:
             b["available_raw"] += amt
@@ -1022,10 +1093,23 @@ def get_admin_finance_overview(db: Session) -> Dict[str, Any]:
             g = _money(e.gross_amount)
             b["gross"] += g
             b["commission"] += _money(g - amt)
+        elif e.entry_type in ("refund_reversal", "online_refund_reversal") and e.gross_amount is not None:
+            g = _money(e.gross_amount)
+            b["gross"] -= g
+            b["commission"] -= _money(g - abs(amt))
         elif e.entry_type == "onsite_commission_due":
             if e.gross_amount is not None:
                 b["gross"] += _money(e.gross_amount)
             b["commission"] += abs(amt)
+
+    pending_payout_rows = (
+        db.query(VendorPayout)
+        .filter(VendorPayout.status.in_(("pending", "processing")))
+        .all()
+    )
+    reserved_by_vc: dict[tuple[UUID, str], Decimal] = defaultdict(lambda: Decimal("0"))
+    for p in pending_payout_rows:
+        reserved_by_vc[(p.vendor_id, (p.currency or "").upper())] += _money(p.amount)
 
     totals_by_currency: dict[str, dict[str, Decimal]] = defaultdict(
         lambda: {
@@ -1040,12 +1124,16 @@ def get_admin_finance_overview(db: Session) -> Dict[str, Any]:
 
     vendor_summaries: List[Dict[str, Any]] = []
     for (vid, cur), b in vc_buckets.items():
-        avail = max(Decimal("0"), _money(b["available_raw"]))
+        reserved = reserved_by_vc.get((vid, cur), Decimal("0"))
+        pending_escrow_val = max(Decimal("0"), _money(b["pending_escrow"]))
+        gross_val = max(Decimal("0"), _money(b["gross"]))
+        commission_val = max(Decimal("0"), _money(b["commission"]))
+        avail = max(Decimal("0"), _money(b["available_raw"] - reserved))
         owed = max(Decimal("0"), _money(-b["available_raw"]))
         t = totals_by_currency[cur]
-        t["gmv"] += b["gross"]
-        t["platform_commission"] += b["commission"]
-        t["escrow_held"] += b["pending_escrow"]
+        t["gmv"] += gross_val
+        t["platform_commission"] += commission_val
+        t["escrow_held"] += pending_escrow_val
         t["payable_to_vendors"] += avail
         t["commission_owed_by_vendors"] += owed
         t["total_paid_out"] += b["total_paid_out"]
@@ -1058,9 +1146,9 @@ def get_admin_finance_overview(db: Session) -> Dict[str, Any]:
                 "vendor_name": (getattr(u, "full_name", None) or getattr(u, "email", "Vendor")) if u else "Vendor",
                 "vendor_email": getattr(u, "email", None) if u else None,
                 "currency": cur,
-                "gross_bookings": float(_money(b["gross"])),
-                "platform_commission": float(_money(b["commission"])),
-                "pending_escrow": float(_money(b["pending_escrow"])),
+                "gross_bookings": float(gross_val),
+                "platform_commission": float(commission_val),
+                "pending_escrow": float(pending_escrow_val),
                 "available_for_payout": float(avail),
                 "commission_owed": float(owed),
                 "total_paid_out": float(_money(b["total_paid_out"])),
@@ -1076,6 +1164,7 @@ def get_admin_finance_overview(db: Session) -> Dict[str, Any]:
     )
 
     return {
+        "commission_rate_percent": float(get_platform_fee_percent(db)),
         "totals_by_currency": {
             cur: {k: float(_money(v)) for k, v in vals.items()}
             for cur, vals in totals_by_currency.items()

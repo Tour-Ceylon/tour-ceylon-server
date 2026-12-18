@@ -69,9 +69,13 @@ class NotificationService:
         payload = self._build_confirmation_payload(inquiry) if status == "converted_to_booking" else {}
         logger.info(f"Created payload for notification: {len(payload)} keys")
         
+        # Resolve user_id if a registered user matches the inquiry email
+        matched_user = self.db.query(User.id).filter(User.email == inquiry.email).first()
+        resolved_user_id = matched_user.id if matched_user else None
+
         # Create notification request
         notification_request = CreateNotificationRequest(
-            user_id=None,  # Guest bookings don't have user_id yet
+            user_id=resolved_user_id,
             recipient_email=inquiry.email,
             type=notification_type,
             title=title,
@@ -226,12 +230,17 @@ class NotificationService:
             elif travel_date:
                 travel_date = str(travel_date)
             
+            raw_travelers = item_data.get("travel_count")
+            if raw_travelers is None:
+                raw_travelers = item_data.get("travelers")
+            travelers_count = int(raw_travelers) if raw_travelers is not None else 1
+
             confirmation_item = BookingConfirmationItem(
                 title=item_data.get("title", "Travel Service"),
                 listingId=listing_id,
                 type=item_data.get("type", "service"),
                 travelDate=travel_date,
-                travelers=int(item_data.get("travelers", 1)),
+                travelers=travelers_count,
                 price=float(item_data.get("price", 0)),
                 currency=inquiry.currency.value
             )
@@ -257,9 +266,17 @@ class NotificationService:
             "Please arrive at pickup location 15 minutes early."
         ]
         
+        inquiry_status_val = str(getattr(inquiry.status, "value", inquiry.status) or "").lower()
+        if notification.type == NotificationType.BOOKING_CANCELLED or inquiry_status_val == "cancelled":
+            preview_status = "cancelled"
+        elif notification.type == NotificationType.BOOKING_QUOTED or inquiry_status_val == "quoted":
+            preview_status = "quoted"
+        else:
+            preview_status = "confirmed"
+
         return BookingConfirmationPreviewResponse(
             reference=inquiry.reference,
-            status="confirmed",
+            status=preview_status,
             customer=customer,
             items=items,
             subtotal=float(inquiry.subtotal),

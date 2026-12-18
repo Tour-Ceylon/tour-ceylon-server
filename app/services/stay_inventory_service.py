@@ -112,6 +112,11 @@ class StayInventoryService:
 
     def create_room_type(self, property_id: UUID, payload: StayRoomTypeCreate) -> StayRoomType:
         property_record = self._require_property(property_id)
+        metadata = dict(payload.metadata or {})
+        if payload.smoking is not None:
+            metadata["smoking"] = payload.smoking
+        if payload.guest_access is not None:
+            metadata["guest_access"] = payload.guest_access
         room_type = StayRoomType(
             property_id=property_record.id,
             name=payload.name.strip(),
@@ -125,7 +130,7 @@ class StayInventoryService:
             bathroom=payload.bathroom,
             discounts=payload.discounts,
             images=self._upload_room_images(property_record, payload.images),
-            metadata_json=payload.metadata,
+            metadata_json=metadata,
         )
         self.db.add(room_type)
         self.db.commit()
@@ -133,17 +138,37 @@ class StayInventoryService:
         return room_type
 
     def update_room_type(self, property_id: UUID, room_type_id: UUID, payload: StayRoomTypeUpdate) -> StayRoomType:
+        from sqlalchemy.orm.attributes import flag_modified
+
         room_type = self._require_room_type(property_id, room_type_id)
-        for field, value in payload.model_dump(by_alias=False, exclude_unset=True).items():
+        updates = payload.model_dump(by_alias=False, exclude_unset=True)
+        metadata_dirty = False
+        merged_metadata = dict(room_type.metadata_json or {})
+        if "metadata" in updates and updates["metadata"] is not None:
+            merged_metadata.update(updates.pop("metadata"))
+            metadata_dirty = True
+        else:
+            updates.pop("metadata", None)
+        for flag_key in ("smoking", "guest_access"):
+            if flag_key in updates:
+                flag_val = updates.pop(flag_key)
+                if flag_val is not None:
+                    merged_metadata[flag_key] = flag_val
+                    metadata_dirty = True
+
+        for field, value in updates.items():
             if field == "max_guests" and value is not None:
                 value = str(value)
             if field == "images":
                 if value is None:
                     continue
                 value = self._upload_room_images(room_type.property, value)
-            if field == "metadata":
-                field = "metadata_json"
             setattr(room_type, field, value)
+
+        if metadata_dirty:
+            room_type.metadata_json = merged_metadata
+            flag_modified(room_type, "metadata_json")
+
         self.db.add(room_type)
         self.db.commit()
         self.db.refresh(room_type)
@@ -157,9 +182,10 @@ class StayInventoryService:
         self.db.commit()
 
     def create_room_unit(self, property_id: UUID, payload: StayRoomUnitCreate) -> StayRoomUnit:
-        self._require_room_type(property_id, payload.room_type_id)
+        property_record = self._require_property(property_id)
+        self._require_room_type(property_record.id, payload.room_type_id)
         room_unit = StayRoomUnit(
-            property_id=property_id,
+            property_id=property_record.id,
             room_type_id=payload.room_type_id,
             room_number=payload.room_number.strip(),
             floor=payload.floor,
@@ -304,6 +330,7 @@ class StayInventoryService:
                 self.refresh_calendar(real_property_id, {missing_room_type_id}, span_start, span_end)
 
         if missing_spans:
+            self.db.commit()
             entries_by_type = self._load_calendar_entries(real_property_id, room_type_ids, start_date, end_date)
 
         entries = [
@@ -437,12 +464,18 @@ class StayInventoryService:
 
         return available_listing_ids
 
-    def create_booking(self, payload: StayBookingCreate, *, confirm: bool = False) -> StayBooking:
+    def create_booking(
+        self, payload: StayBookingCreate, *, user_id: UUID | None = None, confirm: bool = False
+    ) -> StayBooking:
         property_record = self._require_property(payload.property_id)
+        real_property_id = property_record.id
         if payload.check_out_date <= payload.check_in_date:
             raise ValueError("check-out date must be after check-in date")
 
-        user = self.db.get(User, payload.user_id)
+        effective_user_id = user_id or payload.user_id
+        if effective_user_id is None:
+            raise ValueError("Booking user not found")
+        user = self.db.get(User, effective_user_id)
         if user is None:
             raise ValueError("Booking user not found")
 
@@ -456,7 +489,16 @@ class StayInventoryService:
         if nights <= 0:
             raise ValueError("Booking must include at least one night")
 
-        self.refresh_calendar(payload.property_id, requested_room_type_ids, payload.check_in_date, payload.check_out_date - timedelta(days=1))
+        self.refresh_calendar(real_property_id, requested_room_type_ids, payload.check_in_date, payload.check_out_date - timedelta(days=1))
+
+        booking_currency = CurrencyCode.LKR
+        first_room_type = room_type_map.get(payload.items[0].room_type_id) if payload.items else None
+        raw_currency = getattr(first_room_type, "currency", None)
+        if raw_currency:
+            try:
+                booking_currency = CurrencyCode(str(raw_currency).upper())
+            except ValueError:
+                booking_currency = CurrencyCode.LKR
 
         booking_reference = self._generate_booking_reference()
         booking_status = BookingStatus.CONFIRMED if confirm else BookingStatus.PENDING
@@ -467,7 +509,7 @@ class StayInventoryService:
             user_id=user.id,
             status=booking_status,
             total_amount=Decimal("0"),
-            currency=CurrencyCode.LKR,
+            currency=booking_currency,
             payment_status=PaymentTransactionStatus.PENDING,
             booked_at=datetime.utcnow(),
         )
@@ -476,7 +518,7 @@ class StayInventoryService:
 
         stay_booking = StayBooking(
             booking_id=booking.id,
-            property_id=payload.property_id,
+            property_id=real_property_id,
             status=stay_status,
             check_in_date=payload.check_in_date,
             check_out_date=payload.check_out_date,
@@ -497,7 +539,7 @@ class StayInventoryService:
 
             nightly_rate = Decimal(room_type.base_price or 0)
             selected_units = self._allocate_room_units(
-                property_id=payload.property_id,
+                property_id=real_property_id,
                 room_type_id=item.room_type_id,
                 requested_count=item.room_count,
                 check_in_date=payload.check_in_date,
@@ -534,7 +576,7 @@ class StayInventoryService:
                 )
 
         booking.total_amount = total_amount
-        self.refresh_calendar(payload.property_id, requested_room_type_ids, payload.check_in_date, payload.check_out_date - timedelta(days=1))
+        self.refresh_calendar(real_property_id, requested_room_type_ids, payload.check_in_date, payload.check_out_date - timedelta(days=1))
         self.db.commit()
         return self.get_booking(stay_booking.id)
 
@@ -1185,6 +1227,8 @@ class StayInventoryService:
             "bedConfiguration": room_type.bed_configuration,
             "bathroom": room_type.bathroom,
             "discounts": room_type.discounts,
+            "images": room_type.images or [],
+            "metadata": room_type.metadata_json or {},
             "roomUnits": [StayRoomUnitResponse.model_validate(room).model_dump(by_alias=True) for room in room_type.room_units or []],
         }
 

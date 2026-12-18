@@ -324,15 +324,25 @@ def get_bookings_by_listing(
 
     # 1. Query relational bookings table
     try:
+        listing_obj = db.get(Listing, listing_id)
+        listing_title = listing_obj.title if listing_obj else "Reserved Item"
         bookings = booking_repo.get_by_listing_id(listing_id)
         for b in bookings:
             matching_items = [it for it in (b.booking_items or []) if it.listing_id == listing_id]
             first_item = matching_items[0] if matching_items else None
-            title = (first_item.item_metadata or {}).get("title", "Reserved Item") if first_item else "Reserved Item"
-            slot = (first_item.item_metadata or {}).get("time_slot", "Morning Drive") if first_item else "Morning Drive"
-            passengers = int((first_item.item_metadata or {}).get("guests", 1)) if first_item else 1
-            travel_date = first_item.check_in.strftime("%Y-%m-%d") if (first_item and first_item.check_in) else ""
+            title = listing_title
+            slot = "Scheduled"
+            passengers = int(first_item.quantity or 1) if first_item else 1
+            travel_date = first_item.travel_date.strftime("%Y-%m-%d") if (first_item and first_item.travel_date) else ""
             st_val = b.status.value.upper() if hasattr(b.status, "value") else str(b.status).upper()
+            pm_raw = str(getattr(b.payment_method, "value", b.payment_method) or "").lower()
+            if pm_raw == "online":
+                pm_label = "Card / Online"
+            elif pm_raw == "bank_transfer":
+                pm_label = "Bank Transfer"
+            else:
+                pm_label = "Pay on Arrival"
+            curr_val = b.currency.value if hasattr(b.currency, "value") else str(b.currency or "USD")
 
             results.append({
                 "id": str(b.id),
@@ -345,10 +355,10 @@ def get_bookings_by_listing(
                 "travel_date": travel_date,
                 "slot": slot,
                 "passengers": passengers,
-                "price": f"${float(b.total_amount):.2f} {b.currency.value if hasattr(b.currency, 'value') else b.currency}",
+                "price": f"{float(b.total_amount):.2f} {curr_val}",
                 "total_amount": float(b.total_amount),
-                "paymentMethod": "Card / Online",
-                "payment_method": "Card / Online",
+                "paymentMethod": pm_label,
+                "payment_method": pm_label,
                 "status": st_val,
             })
     except Exception:
@@ -384,7 +394,13 @@ def get_bookings_by_listing(
             else:
                 ui_status = "PENDING"
 
-            payment_pref = "Credit / Debit Card" if "Credit" in str(inq.special_requests or "") else "Pay on Arrival"
+            inq_pm = str(getattr(inq.payment_method, "value", inq.payment_method) or "").lower()
+            if inq_pm == "online":
+                payment_pref = "Credit / Debit Card"
+            elif inq_pm == "bank_transfer":
+                payment_pref = "Bank Transfer"
+            else:
+                payment_pref = "Pay on Arrival"
 
             curr_str = inq.currency.value if hasattr(inq.currency, "value") else str(inq.currency or "USD")
             results.append({

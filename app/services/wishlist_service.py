@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models.enum import ListingType
 from app.models.listing import Listing
+from app.models.listingVariant import ListingVariant
 from app.models.wishlist import Wishlist
 
 VALID_ITEM_TYPES = {"tour_package", "destination"}
@@ -36,10 +37,12 @@ def _validate_item_type(item_type: str) -> str:
 
 
 def _resolve_cover_url(listing: Listing) -> Optional[str]:
-    if listing.cover_media and getattr(listing.cover_media, "url", None):
-        return listing.cover_media.url
+    if listing.cover_media:
+        url = getattr(listing.cover_media, "secure_url", None) or getattr(listing.cover_media, "url", None)
+        if url:
+            return url
     for asset in getattr(listing, "media_assets", None) or []:
-        url = getattr(asset, "url", None)
+        url = getattr(asset, "secure_url", None) or getattr(asset, "url", None)
         if url:
             return url
     for item in getattr(listing, "media", None) or []:
@@ -52,7 +55,8 @@ def _resolve_cover_url(listing: Listing) -> Optional[str]:
 def _resolve_base_price(listing: Listing) -> Optional[float]:
     prices: list[float] = []
     for variant in getattr(listing, "variants", None) or []:
-        raw = getattr(variant, "base_price", None)
+        pricing = getattr(variant, "pricing", None)
+        raw = pricing.get("amount") if isinstance(pricing, dict) else getattr(variant, "base_price", None)
         if raw is not None:
             try:
                 val = float(raw)
@@ -165,7 +169,7 @@ def get_full_wishlist(db: Session, user_id: UUID | str) -> dict:
             selectinload(Wishlist.listing).selectinload(Listing.cover_media),
             selectinload(Wishlist.listing).selectinload(Listing.media_assets),
             selectinload(Wishlist.listing).selectinload(Listing.media),
-            selectinload(Wishlist.listing).selectinload(Listing.variants),
+            selectinload(Wishlist.listing).selectinload(Listing.variants).selectinload(ListingVariant.pricing_rules),
         )
         .filter(Wishlist.user_id == validated_user_id)
         .order_by(Wishlist.created_at.desc())

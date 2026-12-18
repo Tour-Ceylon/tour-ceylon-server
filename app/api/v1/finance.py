@@ -157,12 +157,31 @@ _LISTING_TYPE_LABELS = {
 
 _PAYMENT_TYPE_LABELS = {
     "online_earning": "Online Payment",
+    "refund_reversal": "Online Refund",
     "online_refund_reversal": "Online Refund",
     "onsite_commission_due": "Pay at Property",
     "payout_debit": "Bank Payout",
     "commission_settlement_payhere": "Commission Settlement",
     "commission_settlement_bank": "Commission Settlement",
 }
+
+
+def require_approved_vendor_or_admin(current_user: User = Depends(get_current_user)) -> User:
+    role_val = getattr(current_user.role, "value", current_user.role)
+    role_upper = str(role_val or "").strip().upper()
+    if role_upper == UserRole.ADMIN.value:
+        return current_user
+    if role_upper == UserRole.VENDOR.value:
+        if (getattr(current_user, "vendor_status", None) or "").strip().lower() != "approved":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Vendor account must be approved.",
+            )
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Forbidden: Vendor or Admin role required.",
+    )
 
 
 def _resolve_vendor_ledger_context(
@@ -277,7 +296,7 @@ def _resolve_vendor_ledger_context(
         }
 
         # Aggregate per-listing revenue & payout breakdown for booking ledger rows
-        if row.entry_type in ("online_earning", "online_refund_reversal", "onsite_commission_due") and listing_title:
+        if row.entry_type in ("online_earning", "refund_reversal", "online_refund_reversal", "onsite_commission_due") and listing_title:
             cur = (row.currency or "LKR").upper()
             key = (listing_id_str or listing_title, cur)
             b = buckets.get(key)
@@ -312,10 +331,13 @@ def _resolve_vendor_ledger_context(
                     b["pending_escrow"] += amt
                 else:
                     b["available_amount"] += amt
-            elif row.entry_type == "online_refund_reversal":
+            elif row.entry_type in ("refund_reversal", "online_refund_reversal"):
                 b["gross_total"] -= gross
                 b["net_earning"] += amt  # negative
-                b["available_amount"] += amt
+                if avail_ts > now:
+                    b["pending_escrow"] += amt
+                else:
+                    b["available_amount"] += amt
             elif row.entry_type == "onsite_commission_due":
                 b["booking_refs"].add(ref_key)
                 b["onsite_refs"].add(ref_key)
@@ -336,7 +358,7 @@ def _resolve_vendor_ledger_context(
                 "gross_total": float(finance_svc._money(max(Decimal("0"), b["gross_total"]))),
                 "net_earning": float(finance_svc._money(b["net_earning"])),
                 "commission_owed": float(finance_svc._money(b["commission_owed"])),
-                "pending_escrow": float(finance_svc._money(b["pending_escrow"])),
+                "pending_escrow": float(finance_svc._money(max(Decimal("0"), b["pending_escrow"]))),
                 "available_amount": float(finance_svc._money(max(Decimal("0"), b["available_amount"]))),
             }
         )
@@ -421,7 +443,7 @@ def get_vendor_finance_summary(
     limit: int = Query(50, ge=1, le=200),
     vendor_id: Optional[UUID] = Query(default=None),
     listing_id: Optional[UUID] = Query(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     """Live per-currency vendor balances (Pending Escrow, Available, Commission Owed, Paid Out) + ledger.
@@ -507,7 +529,7 @@ def get_vendor_finance_summary(
 
 @router.get("/vendor/bank-account")
 def get_vendor_bank_account(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     return {"bank_account": _serialize_bank(finance_svc.get_vendor_bank_account(db, current_user.id))}
@@ -516,7 +538,7 @@ def get_vendor_bank_account(
 @router.put("/vendor/bank-account")
 def upsert_vendor_bank_account(
     body: BankAccountUpsertBody,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     acct = finance_svc.upsert_vendor_bank_account(db, current_user.id, body.model_dump())
@@ -567,7 +589,7 @@ def _resolve_portal_settlement_urls(
 def start_payhere_commission_settlement(
     body: PayHereSettlementBody,
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
@@ -614,7 +636,7 @@ def start_payhere_commission_settlement(
 @router.post("/vendor/settle-commission/upload-slip", status_code=status.HTTP_201_CREATED)
 def upload_incoming_commission_slip(
     file: UploadFile = File(...),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     """Upload an INCOMING bank deposit slip (vendor -> Travel Ready Tours commission payment).
@@ -659,7 +681,7 @@ def upload_incoming_commission_slip(
 @router.post("/vendor/settle-commission/bank-deposit", status_code=status.HTTP_201_CREATED)
 def submit_bank_deposit_commission_settlement(
     body: BankDepositSettlementBody,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     """Vendor submits a bank deposit reference / receipt URL for staff verification."""
