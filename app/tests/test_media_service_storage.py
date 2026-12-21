@@ -15,6 +15,7 @@ from app.services.media_service import MediaService
 
 @pytest.fixture
 def svc(monkeypatch):
+    monkeypatch.setattr(media_service.settings, "R2_PUBLIC_BASE_URL", "https://cdn")
     service = MediaService.__new__(MediaService)
     service.db = MagicMock()
     service.media_repo = MagicMock()
@@ -73,13 +74,14 @@ def test_batch_failure_cleans_up_uploaded(svc, store):
     store.delete.assert_called_once_with("pfx/0.png")
 
 
-def _media(key):
-    return SimpleNamespace(id=uuid4(), storage_key=key, is_primary=False)
+def _media(key, url=None):
+    return SimpleNamespace(id=uuid4(), storage_key=key, is_primary=False,
+                           secure_url=url if url is not None else f"https://cdn/{key}")
 
 
-def _delete(svc, key):
+def _delete(svc, key, url=None):
     owner = SimpleNamespace(id=uuid4(), cover_media_id=None, cover_image=None, gallery=[])
-    media = _media(key)
+    media = _media(key, url)
     svc._get_owner = lambda *a: owner
     svc._get_owner_media_or_404 = lambda *a: media
     svc.delete_media(MediaOwnerType.LISTING, owner.id, media.id)
@@ -89,6 +91,12 @@ def _delete(svc, key):
 @pytest.mark.parametrize("key", ["listing-projection/abc/xyz", "legacy/old"])
 def test_delete_skips_non_owned(svc, store, key):
     media = _delete(svc, key)
+    store.delete.assert_not_called()
+    svc.media_repo.delete_media.assert_called_once_with(media)
+
+
+def test_delete_skips_legacy_cloudinary_row(svc, store):
+    media = _delete(svc, "tour-ceylon/listings/1/a", "https://res.cloudinary.com/x/image/upload/v1/tour-ceylon/listings/1/a.jpg")
     store.delete.assert_not_called()
     svc.media_repo.delete_media.assert_called_once_with(media)
 

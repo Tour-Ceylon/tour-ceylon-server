@@ -8,6 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.errors import AdminAPIError
+from app.config.settings import settings
 from app.integrations import storage
 from app.integrations.storage import StorageError
 from app.models.enum import MediaOwnerType
@@ -124,7 +125,7 @@ class MediaService:
         # "legacy/" ids never had a stored object, and "listing-projection/" rows are
         # projected from a vendor's stay media: the real object belongs to that stay,
         # so only the row is removed, never the object.
-        if self._owns_stored_object(media.storage_key):
+        if self._owns_stored_object(media.storage_key, media.secure_url):
             try:
                 storage.delete(media.storage_key)
             except StorageError as exc:
@@ -290,5 +291,14 @@ class MediaService:
             "gallery": owner.gallery,
         }
 
-    def _owns_stored_object(self, storage_key: str) -> bool:
-        return not storage_key.startswith(self.NON_OWNED_KEY_PREFIXES)
+    @staticmethod
+    def _is_r2_url(url: str | None) -> bool:
+        base = (settings.R2_PUBLIC_BASE_URL or "").rstrip("/")
+        return bool(base and url and url.startswith(base + "/"))
+
+    def _owns_stored_object(self, storage_key: str, secure_url: str | None = None) -> bool:
+        # Legacy rows (Cloudinary-hosted URLs) share this table with R2 rows; only rows
+        # whose URL is served from our R2 domain have an object we may delete.
+        if storage_key.startswith(self.NON_OWNED_KEY_PREFIXES):
+            return False
+        return self._is_r2_url(secure_url)

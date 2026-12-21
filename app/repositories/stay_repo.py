@@ -2,6 +2,7 @@ import base64
 import binascii
 from datetime import datetime, timezone
 import re
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from sqlalchemy import func, or_
@@ -837,6 +838,14 @@ class StayRepository:
                     )
                 )
 
+    @staticmethod
+    def _key_from_url(url: str) -> str:
+        path = urlsplit(url).path.lstrip("/")
+        # Cloudinary delivery URLs: drop "image/upload/v123/" and the extension.
+        match = re.search(r"/upload/(?:v\d+/)?(.+?)(?:\.[A-Za-z0-9]+)?$", "/" + path)
+        key = match.group(1) if match else path
+        return key or url
+
     def _create_listing_media_assets(self, listing: Listing, property_record: StayProperty) -> None:
         projected_prefix = f"listing-projection/{listing.id}/"
         listing.cover_media_id = None
@@ -853,8 +862,11 @@ class StayRepository:
                 or item.get("cloudinary_public_id")
             )
             url = item.get("url")
-            if not public_id or not url:
+            if not url:
                 continue
+            if not public_id:
+                # Items saved as plain URLs (no storageKey) still need a stable, unique key.
+                public_id = self._key_from_url(url)
             is_primary = item.get("role") == "cover" or index == 0
             media = MediaAsset(
                 owner_type=MediaOwnerType.LISTING,
