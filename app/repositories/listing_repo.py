@@ -271,22 +271,24 @@ class ListingRepository:
         self.db.commit()
         return True
 
-    def deactivate(self, listing_id: UUID) -> Optional[Listing]:
+    def deactivate(self, listing_id: UUID, status: ListingStatus = ListingStatus.DRAFT) -> Optional[Listing]:
         db_listing = self.get_by_id(listing_id)
         if not db_listing:
             return None
 
         db_listing.is_active = False
+        db_listing.status = status
         self.db.commit()
         self.db.refresh(db_listing)
         return self.get_by_id(db_listing.id)
 
-    def activate(self, listing_id: UUID) -> Optional[Listing]:
+    def activate(self, listing_id: UUID, status: ListingStatus = ListingStatus.PUBLISHED) -> Optional[Listing]:
         db_listing = self.get_by_id(listing_id)
         if not db_listing:
             return None
 
         db_listing.is_active = True
+        db_listing.status = status
         self.db.commit()
         self.db.refresh(db_listing)
         return self.get_by_id(db_listing.id)

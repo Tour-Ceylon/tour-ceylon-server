@@ -355,7 +355,7 @@ def archive_listing(
 ):
     """Archive listing (soft delete)"""
     
-    listing = listing_repo.deactivate(listing_id)
+    listing = listing_repo.deactivate(listing_id, status=ListingStatus.ARCHIVED)
     if not listing:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -373,7 +373,7 @@ def publish_listing(
 ):
     """Publish (activate) listing"""
     
-    listing = listing_repo.activate(listing_id)
+    listing = listing_repo.activate(listing_id, status=ListingStatus.PUBLISHED)
     if not listing:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -391,7 +391,7 @@ def draft_listing(
 ):
     """Set listing to draft (deactivate)"""
     
-    listing = listing_repo.deactivate(listing_id)
+    listing = listing_repo.deactivate(listing_id, status=ListingStatus.DRAFT)
     if not listing:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

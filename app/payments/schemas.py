@@ -73,6 +73,8 @@ class PaymentStatusResponse(BaseModel):
 class HoldReleaseResult(BaseModel):
     released: int
     references: List[str] = []
+    auto_billed_onsite: int = 0
+    auto_billed_references: List[str] = []
 
 
 class AdminPaymentItem(BaseModel):

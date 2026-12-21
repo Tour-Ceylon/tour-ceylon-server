@@ -1,6 +1,6 @@
 """Driver profile photos that an admin must approve before they are shown anywhere.
 
-A driver uploads a photo (taken with the camera or picked from the gallery). It is stored in Cloudinary and recorded
+A driver uploads a photo (taken with the camera or picked from the gallery). It is stored in object storage (R2) and recorded
 in `driver_avatar_submissions` as "pending". Only a photo an admin has approved is ever returned as the driver's
 `avatar_url`; the driver and admins can also see the newest submission so they can review or fix it.
 """
@@ -13,7 +13,8 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 
 from app.core.logging import logger
-from app.integrations.cloudinary import CloudinaryIntegrationError, delete_image, upload_image
+from app.integrations import storage
+from app.integrations.storage import StorageError
 from app.models.driver import Driver, DriverAvatarSubmission
 from app.models.user import User
 from app.repositories.driver_repository import DriverRepository
@@ -24,6 +25,7 @@ REJECTED = "rejected"
 WITHDRAWN = "withdrawn"
 
 ALLOWED_TYPES = {"image/jpeg", "image/png", "image/webp"}
+EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 MAX_BYTES = 5 * 1024 * 1024
 EDITABLE_DRIVER_STATUSES = {"pending_review", "approved"}
 
@@ -128,8 +130,9 @@ class DriverAvatarService:
         previous = self._pending_or_503(driver.id)
 
         try:
-            uploaded = upload_image(data, folder=f"driver_avatars/{driver.id}")
-        except CloudinaryIntegrationError as exc:
+            key = storage.build_key("driver-avatars", driver.id, EXTENSIONS[declared])
+            uploaded = storage.put(data, key, declared)
+        except StorageError as exc:
             logger.error("driver_avatar.upload_failed driver_id=%s error=%s", driver.id, exc)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -142,19 +145,23 @@ class DriverAvatarService:
                 previous.status = WITHDRAWN
             submission = DriverAvatarSubmission(
                 driver_id=driver.id,
-                image_url=uploaded["secure_url"],
-                cloudinary_public_id=uploaded.get("public_id"),
+                image_url=uploaded.url,
+                storage_key=uploaded.key,
                 status=PENDING,
             )
             self.db.add(submission)
             self.db.commit()
         except (ProgrammingError, OperationalError):
             self.db.rollback()
-            self._discard_asset(uploaded.get("public_id"))
+            self._discard_asset(uploaded.key)
             raise _NOT_READY
+        except Exception:
+            self.db.rollback()
+            self._discard_asset(uploaded.key)
+            raise
 
-        if previous and previous.cloudinary_public_id:
-            self._discard_asset(previous.cloudinary_public_id)
+        if previous and previous.storage_key:
+            self._discard_asset(previous.storage_key)
         self.db.refresh(submission)
         return submission
 
@@ -165,7 +172,7 @@ class DriverAvatarService:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="There is no photo waiting for review.")
         pending.status = WITHDRAWN
         self.db.commit()
-        self._discard_asset(pending.cloudinary_public_id)
+        self._discard_asset(pending.storage_key)
         self.db.refresh(pending)
         return pending
 
@@ -215,10 +222,10 @@ class DriverAvatarService:
         return latest if latest and latest.status == PENDING else None
 
     @staticmethod
-    def _discard_asset(public_id: Optional[str]) -> None:
-        if not public_id:
+    def _discard_asset(storage_key: Optional[str]) -> None:
+        if not storage_key:
             return
         try:
-            delete_image(public_id)
-        except CloudinaryIntegrationError as exc:
-            logger.warning("driver_avatar.cleanup_failed public_id=%s error=%s", public_id, exc)
+            storage.delete(storage_key)
+        except StorageError as exc:
+            logger.warning("driver_avatar.cleanup_failed storage_key=%s error=%s", storage_key, exc)

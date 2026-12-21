@@ -12,8 +12,10 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, List, Optional
 from uuid import UUID
 
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.models.enum import ListingType
 from app.models.listing import Listing
 from app.models.stay import StayProperty, StayRoomType
 from app.payments.errors import PaymentError
@@ -236,13 +238,80 @@ def _travelers(item: dict) -> int:
 FLAT_BOOKING_UNITS = frozenset({"per_vehicle", "per_group", "per_package"})
 
 
+def _price_tour_pricing_config(listing: Listing, item: dict, currency: str) -> Optional[Decimal]:
+    """Server-side verification for Tour Packages configured with Pax Tiers + Room Adjustments."""
+    ltype = getattr(listing, "listing_type", None)
+    ltype_str = str(getattr(ltype, "value", ltype) or "").lower()
+    if ltype != ListingType.TOUR and ltype_str != "tour":
+        return None
+    try:
+        tour_detail = getattr(listing, "tour_detail", None)
+    except OperationalError:
+        return None
+    raw_cfg = getattr(tour_detail, "pricing_config", None) if tour_detail is not None else None
+    if not isinstance(raw_cfg, dict) or not (
+        raw_cfg.get("paxTiers")
+        or raw_cfg.get("pax_tiers")
+        or raw_cfg.get("hotelTiers")
+        or raw_cfg.get("hotel_tiers")
+    ):
+        return None
+
+    from app.services.tour_pricing_engine import calculate_tour_package_price, normalize_tour_pricing_config
+
+    cfg = normalize_tour_pricing_config(raw_cfg)
+    if not cfg or (not cfg.get("paxTiers") and not cfg.get("hotelTiers")):
+        return None
+    if cfg["currency"].upper() != currency:
+        raise PaymentError(409, UNVERIFIABLE)
+
+    pax = _travelers(item)
+    rooms = (
+        item.get("room_allocation")
+        or item.get("roomAllocation")
+        or item.get("tour_rooms")
+        or item.get("tourRooms")
+    )
+    hotel_tier_id = (
+        item.get("hotel_tier_id")
+        or item.get("hotelTierId")
+        or item.get("hotel_tier")
+        or item.get("hotelTier")
+    )
+    try:
+        breakdown = calculate_tour_package_price(
+            cfg,
+            pax=pax,
+            rooms=rooms if isinstance(rooms, dict) else None,
+            hotel_tier_id=str(hotel_tier_id) if hotel_tier_id else None,
+        )
+    except ValueError as exc:
+        raise PaymentError(409, str(exc)) from exc
+
+    submitted_price = _dec(item.get("price"))
+    unit_val = str(_get(item, "booking_unit", "bookingUnit") or "").lower()
+    if unit_val in FLAT_BOOKING_UNITS:
+        expected_submitted = breakdown.subtotal
+    else:
+        expected_submitted = breakdown.per_person_before_tax
+
+    if not _close(submitted_price, expected_submitted) and not _close(submitted_price, breakdown.subtotal):
+        raise PaymentError(409, PRICE_CHANGED)
+
+    return breakdown.subtotal
+
+
 def _price_variant_listing(listing: Listing, item: dict, currency: str) -> Decimal:
     """Tours, packages, safaris and experiences.
 
-    The submitted price must match one of the listing's active variant prices.
-    Per-vehicle / per-group / per-package variants are priced flat (1x per booking);
-    per-person variants are priced per traveler (`price x travelers`).
+    For Tour Packages with a configured Pax-Tier + Room-Adjustment pricing_config,
+    recomputes the exact package subtotal from tour_detail.pricing_config.
+    Otherwise, matches one of the listing's active variant prices.
     """
+    tour_total = _price_tour_pricing_config(listing, item, currency)
+    if tour_total is not None:
+        return tour_total
+
     price = _dec(item.get("price"))
     active_variants = [
         v for v in (listing.variants or [])

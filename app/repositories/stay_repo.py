@@ -2,13 +2,15 @@ import base64
 import binascii
 from datetime import datetime, timezone
 import re
+from urllib.parse import urlsplit
 from uuid import UUID
 
+from fastapi import HTTPException, status
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.integrations.cloudinary import upload_image
+from app.integrations import storage
 from app.models.destination import Destination
 from app.models.enum import (
     BookingUnit,
@@ -94,7 +96,17 @@ class StayRepository:
         else:
             db_property = self.get_for_vendor(user_id, property_id)
             if db_property is None:
-                db_property = self.create_from_listing(user_id, property_id)
+                existing_other = (
+                    self.db.query(StayProperty.id, StayProperty.vendor_id)
+                    .filter(or_(StayProperty.id == property_id, StayProperty.listing_id == property_id))
+                    .first()
+                )
+                if existing_other is not None and existing_other.vendor_id != user_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Not authorized to manage this stay property",
+                    )
+                db_property = self.create_from_listing(user_id, property_id, enforce_owner=True)
 
         if db_property is None:
             return None
@@ -162,7 +174,17 @@ class StayRepository:
         else:
             db_property = self.get_for_vendor(user_id, property_id)
             if db_property is None:
-                db_property = self.create_from_listing(user_id, property_id)
+                existing_other = (
+                    self.db.query(StayProperty.id, StayProperty.vendor_id)
+                    .filter(or_(StayProperty.id == property_id, StayProperty.listing_id == property_id))
+                    .first()
+                )
+                if existing_other is not None and existing_other.vendor_id != user_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Not authorized to manage this stay property",
+                    )
+                db_property = self.create_from_listing(user_id, property_id, enforce_owner=True)
 
         if db_property is None:
             return None
@@ -312,13 +334,20 @@ class StayRepository:
             self.db.commit()
         return property_record
 
-    def create_from_listing(self, vendor_id: UUID, listing_id: UUID) -> StayProperty | None:
+    def create_from_listing(
+        self, vendor_id: UUID | None, listing_id: UUID, *, enforce_owner: bool = False
+    ) -> StayProperty | None:
         existing = (
             self._base_query()
             .filter(or_(StayProperty.id == listing_id, StayProperty.listing_id == listing_id))
             .first()
         )
         if existing is not None:
+            if enforce_owner and existing.vendor_id != vendor_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Not authorized to manage this stay property",
+                )
             return existing
 
         listing = (
@@ -337,6 +366,11 @@ class StayRepository:
         )
         if listing is None:
             return None
+        if enforce_owner and listing.vendor_id != vendor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to manage this stay property",
+            )
 
         detail = listing.hotel_detail
         target_vendor_id = listing.vendor_id or vendor_id
@@ -470,7 +504,6 @@ class StayRepository:
 
     def _normalize_media_payload(self, media_items: list[dict], vendor_id: UUID) -> list[dict]:
         normalized: list[dict] = []
-        folder = f"tour-ceylon/vendor-stays/{vendor_id}"
 
         for index, item in enumerate(media_items):
             url = item.get("url")
@@ -486,6 +519,7 @@ class StayRepository:
                 raise ValueError("Unsupported image data URL format")
 
             content_type, encoded = match.groups()
+            content_type = content_type.lower()
             try:
                 file_bytes = base64.b64decode(encoded, validate=True)
             except (binascii.Error, ValueError) as exc:
@@ -496,17 +530,27 @@ class StayRepository:
             if len(file_bytes) > self.MAX_IMAGE_BYTES:
                 raise ValueError("Uploaded image exceeds size limit")
 
-            upload_result = upload_image(file_bytes, folder=folder)
+            ext = content_type.split("/", 1)[-1].lower()
+            ext = {"jpeg": "jpg", "svg+xml": "svg"}.get(ext, ext)
+            key = storage.build_key("vendor-stays", vendor_id, ext)
+            stored = storage.put(file_bytes, key, content_type)
             normalized.append(
                 {
-                    **{key: value for key, value in item.items() if key != "url"},
-                    "url": upload_result["secure_url"],
-                    "cloudinaryPublicId": upload_result["public_id"],
-                    "resourceType": upload_result.get("resource_type", "image"),
-                    "format": upload_result.get("format"),
-                    "width": upload_result.get("width"),
-                    "height": upload_result.get("height"),
-                    "bytes": upload_result.get("bytes", len(file_bytes)),
+                    **{
+                        key_: value
+                        for key_, value in item.items()
+                        # cloudinaryPublicId / cloudinary_public_id: deprecated aliases (vendor portal, legacy rows)
+                        if key_ not in {"url", "storageKey", "cloudinaryPublicId", "cloudinary_public_id"}
+                    },
+                    "url": stored.url,
+                    "storageKey": stored.key,
+                    # Deprecated alias of storageKey, kept for the vendor portal contract.
+                    "cloudinaryPublicId": stored.key,
+                    "resourceType": "image",
+                    "format": stored.format,
+                    "width": stored.width,
+                    "height": stored.height,
+                    "bytes": stored.bytes,
                     "contentType": content_type,
                     "sortOrder": item.get("sortOrder", index),
                 }
@@ -576,20 +620,25 @@ class StayRepository:
         return property_data
 
     def _replace_children(self, db_property: StayProperty, data: dict) -> None:
-        # 1. Replace Amenities
-        for amenity_map in list(db_property.amenities or []):
-            self.db.delete(amenity_map)
-        self.db.flush()
+        # 1. Replace Amenities (only when explicitly provided in payload)
+        if "amenities" in data and data["amenities"] is not None:
+            for amenity_map in list(db_property.amenities or []):
+                self.db.delete(amenity_map)
+            self.db.flush()
 
-        for amenity_data in data.get("amenities", []):
-            amenity = self._get_or_create_amenity(amenity_data)
-            self.db.add(
-                StayPropertyAmenityMap(
-                    property_id=db_property.id,
-                    amenity_id=amenity.id,
-                    value=self._wrap_amenity_value(amenity_data.get("value")),
+            for amenity_data in data.get("amenities", []):
+                amenity = self._get_or_create_amenity(amenity_data)
+                self.db.add(
+                    StayPropertyAmenityMap(
+                        property_id=db_property.id,
+                        amenity_id=amenity.id,
+                        value=self._wrap_amenity_value(amenity_data.get("value")),
+                    )
                 )
-            )
+
+        if "room_types" not in data or data["room_types"] is None:
+            self.db.flush()
+            return
 
         # 2. Upsert Room Types & Units (preserving IDs to protect room blocks and booking FK constraints)
         from collections import defaultdict
@@ -721,32 +770,66 @@ class StayRepository:
 
     def _hotel_detail_payload(self, property_record: StayProperty) -> dict:
         policies = property_record.policies or {}
+        rate_plans = policies.get("ratePlans") or {}
+        contact = property_record.contact or {}
         amenities = [mapping.name for mapping in property_record.amenities or [] if mapping.name]
         room_types = list(property_record.room_types or [])
         room_count = sum(len(room_type.room_units or []) for room_type in room_types) or len(room_types) or 1
         max_guest_capacity = sum(self._safe_int(room_type.max_guests) or 0 for room_type in room_types) or None
 
+        check_in_raw = policies.get("checkInTime") or policies.get("checkInFrom")
+        check_out_raw = policies.get("checkOutTime") or policies.get("checkOutUntil")
+        meal_plans_raw = policies.get("mealPlans")
+        if meal_plans_raw:
+            meal_plans = self._normalize_list(meal_plans_raw)
+        elif policies.get("breakfastIncluded"):
+            meal_plans = ["breakfast"]
+        else:
+            meal_plans = []
+
+        cancellation_policy = (
+            rate_plans.get("standardCancellationPolicy")
+            or policies.get("cancellationPolicy")
+            or policies.get("cancellationDetails")
+        )
+        child_policy = (
+            rate_plans.get("childPolicy")
+            or policies.get("childrenPolicy")
+            or policies.get("childPolicy")
+        )
+        pets_raw = policies.get("petsAllowed")
+        if pets_raw is None:
+            pets_raw = rate_plans.get("petsAllowed")
+        pets_allowed = bool(pets_raw) if pets_raw is not None else None
+
+        wifi_available = any(
+            ("wifi" in name.lower() or "wi-fi" in name.lower())
+            for name in amenities
+        )
+
         return {
             "property_type": self._map_property_type(property_record.property_type),
             "star_rating": self._safe_int((property_record.metadata_json or {}).get("starRating")) or 3,
-            "check_in_time": self._parse_time_or_default(policies.get("checkInTime"), "14:00"),
-            "check_out_time": self._parse_time_or_default(policies.get("checkOutTime"), "11:00"),
+            "check_in_time": self._parse_time_or_default(check_in_raw, "14:00"),
+            "check_out_time": self._parse_time_or_default(check_out_raw, "11:00"),
             "property_name": property_record.name,
             "short_location": property_record.city or property_record.district,
             "address_line_1": property_record.address,
             "city": property_record.city,
             "district": property_record.district,
-            "contact_phone": (property_record.contact or {}).get("phone"),
-            "contact_email": (property_record.contact or {}).get("email"),
+            "contact_phone": contact.get("phone"),
+            "contact_email": contact.get("email"),
+            "website": contact.get("website"),
             "amenities": amenities,
-            "languages_spoken": (property_record.contact or {}).get("languages") or [],
+            "languages_spoken": contact.get("languages") or [],
             "room_count": room_count,
             "max_guest_capacity": max_guest_capacity,
-            "meal_plans": ["breakfast"] if policies.get("breakfastIncluded") else [],
+            "meal_plans": meal_plans,
             "parking_available": bool(policies.get("parking")),
-            "wifi_available": "WiFi" in amenities or "Wifi" in amenities or "Wi-Fi" in amenities,
-            "child_policy": (policies.get("ratePlans") or {}).get("childPolicy"),
-            "cancellation_policy": (policies.get("ratePlans") or {}).get("standardCancellationPolicy"),
+            "wifi_available": wifi_available,
+            "pets_allowed": pets_allowed,
+            "child_policy": child_policy,
+            "cancellation_policy": cancellation_policy,
             "smoking_policy": "See room details",
             "extra_bed_policy": None,
             "check_in_notes": None,
@@ -827,24 +910,40 @@ class StayRepository:
                     )
                 )
 
+    @staticmethod
+    def _key_from_url(url: str) -> str:
+        path = urlsplit(url).path.lstrip("/")
+        # Cloudinary delivery URLs: drop "image/upload/v123/" and the extension.
+        match = re.search(r"/upload/(?:v\d+/)?(.+?)(?:\.[A-Za-z0-9]+)?$", "/" + path)
+        key = match.group(1) if match else path
+        return key or url
+
     def _create_listing_media_assets(self, listing: Listing, property_record: StayProperty) -> None:
         projected_prefix = f"listing-projection/{listing.id}/"
         listing.cover_media_id = None
         for media in list(listing.media_assets or []):
-            if (media.cloudinary_public_id or "").startswith(projected_prefix):
+            if (media.storage_key or "").startswith(projected_prefix):
                 self.db.delete(media)
         self.db.flush()
 
         for index, item in enumerate(property_record.media or []):
-            public_id = item.get("cloudinaryPublicId") or item.get("cloudinary_public_id")
+            public_id = (
+                item.get("storageKey")
+                # Legacy-read fallbacks: deprecated aliases of storageKey (vendor portal, old rows)
+                or item.get("cloudinaryPublicId")
+                or item.get("cloudinary_public_id")
+            )
             url = item.get("url")
-            if not public_id or not url:
+            if not url:
                 continue
+            if not public_id:
+                # Items saved as plain URLs (no storageKey) still need a stable, unique key.
+                public_id = self._key_from_url(url)
             is_primary = item.get("role") == "cover" or index == 0
             media = MediaAsset(
                 owner_type=MediaOwnerType.LISTING,
                 owner_id=listing.id,
-                cloudinary_public_id=f"listing-projection/{listing.id}/{public_id}",
+                storage_key=f"listing-projection/{listing.id}/{public_id}",
                 secure_url=url,
                 resource_type=item.get("resourceType") or "image",
                 format=item.get("format"),
@@ -907,11 +1006,14 @@ class StayRepository:
 
     @staticmethod
     def _safe_int(raw_value) -> int | None:
-        if raw_value is None:
+        if raw_value is None or isinstance(raw_value, bool):
             return None
         try:
             return int(raw_value)
         except (TypeError, ValueError):
+            match = re.match(r"^\s*(\d+)", str(raw_value))
+            if match:
+                return int(match.group(1))
             return None
 
     @staticmethod

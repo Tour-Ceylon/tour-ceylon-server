@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from uuid import UUID
 
 from fastapi import UploadFile, status
@@ -7,14 +8,18 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.errors import AdminAPIError
-from app.integrations.cloudinary import CloudinaryIntegrationError, delete_image, upload_image
+from app.config.settings import settings
+from app.integrations import storage
+from app.integrations.storage import StorageError
 from app.models.enum import MediaOwnerType
 from app.repositories.listing_repo import ListingRepository
 from app.repositories.media_repo import MediaRepository
 
+logger = logging.getLogger("app.media")
+
 
 class MediaService:
-    """Business logic for Cloudinary-backed listing and package media."""
+    """Business logic for R2-backed listing and package media."""
 
     ALLOWED_CONTENT_TYPES = {
         "image/jpeg",
@@ -22,6 +27,13 @@ class MediaService:
         "image/webp",
         "image/gif",
     }
+    EXTENSIONS = {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/gif": "gif",
+    }
+    NON_OWNED_KEY_PREFIXES = ("legacy/", "listing-projection/")
     MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
 
     def __init__(self, db: Session):
@@ -110,11 +122,14 @@ class MediaService:
         media = self._get_owner_media_or_404(owner_type, owner_id, media_id)
         next_cover = None
 
-        if not self._is_legacy_public_id(media.cloudinary_public_id):
+        # "legacy/" ids never had a stored object, and "listing-projection/" rows are
+        # projected from a vendor's stay media: the real object belongs to that stay,
+        # so only the row is removed, never the object.
+        if self._owns_stored_object(media.storage_key, media.secure_url):
             try:
-                delete_image(media.cloudinary_public_id)
-            except CloudinaryIntegrationError as exc:
-                raise AdminAPIError(status.HTTP_502_BAD_GATEWAY, "Failed to delete media from Cloudinary") from exc
+                storage.delete(media.storage_key)
+            except StorageError as exc:
+                raise AdminAPIError(status.HTTP_502_BAD_GATEWAY, "Failed to delete media from storage") from exc
 
         try:
             was_cover = media.is_primary or getattr(owner, "cover_media_id", None) == media.id
@@ -149,15 +164,16 @@ class MediaService:
 
         normalized_alt_texts = self._normalize_alt_texts(files, alt_texts)
         normalized_sort_orders = self._normalize_sort_orders(files, sort_orders, owner_type, owner.id)
-        uploaded_public_ids: list[str] = []
-        folder = self._build_folder(owner_type, owner.id)
+        uploaded_keys: list[str] = []
         existing_cover = self.media_repo.get_cover_media(owner_type, owner.id)
 
         try:
             for index, upload in enumerate(files):
                 file_bytes = self._read_and_validate_file(upload)
-                cloudinary_result = upload_image(file_bytes, folder=folder)
-                uploaded_public_ids.append(cloudinary_result["public_id"])
+                content_type = upload.content_type
+                key = storage.build_key(self._key_kind(owner_type), owner.id, self.EXTENSIONS[content_type])
+                stored = storage.put(file_bytes, key, content_type)
+                uploaded_keys.append(stored.key)
 
                 make_primary = False
                 if index == 0 and (is_primary or existing_cover is None):
@@ -169,13 +185,13 @@ class MediaService:
                 media = self.media_repo.create_media(
                     owner_type=owner_type,
                     owner_id=owner.id,
-                    cloudinary_public_id=cloudinary_result["public_id"],
-                    secure_url=cloudinary_result["secure_url"],
-                    resource_type=cloudinary_result.get("resource_type", "image"),
-                    format=cloudinary_result.get("format"),
-                    width=cloudinary_result.get("width"),
-                    height=cloudinary_result.get("height"),
-                    bytes=cloudinary_result.get("bytes"),
+                    storage_key=stored.key,
+                    secure_url=stored.url,
+                    resource_type="image",
+                    format=stored.format,
+                    width=stored.width,
+                    height=stored.height,
+                    bytes=stored.bytes,
                     alt_text=normalized_alt_texts[index],
                     sort_order=normalized_sort_orders[index],
                     is_primary=make_primary,
@@ -184,14 +200,19 @@ class MediaService:
                     self._update_owner_cover(owner_type, owner, media.id)
 
             self.db.commit()
-        except CloudinaryIntegrationError as exc:
+        except StorageError as exc:
             self.db.rollback()
-            self._cleanup_uploaded_assets(uploaded_public_ids)
-            raise AdminAPIError(status.HTTP_502_BAD_GATEWAY, "Failed to upload media to Cloudinary") from exc
+            self._cleanup_uploaded_assets(uploaded_keys)
+            raise AdminAPIError(status.HTTP_502_BAD_GATEWAY, "Failed to upload media to storage") from exc
         except SQLAlchemyError as exc:
             self.db.rollback()
-            self._cleanup_uploaded_assets(uploaded_public_ids)
+            self._cleanup_uploaded_assets(uploaded_keys)
             raise AdminAPIError(status.HTTP_500_INTERNAL_SERVER_ERROR, "Failed to save media") from exc
+        except Exception:
+            # e.g. a bad/oversize later file (400): do not orphan earlier uploads
+            self.db.rollback()
+            self._cleanup_uploaded_assets(uploaded_keys)
+            raise
 
     def _get_listing(self, listing_id: UUID):
         listing = self.listing_repo.get_by_id(listing_id)
@@ -247,13 +268,8 @@ class MediaService:
         start = existing_media[-1].sort_order + 1 if existing_media else 0
         return [start + index for index in range(len(files))]
 
-    def _build_folder(self, owner_type: MediaOwnerType, owner_id: UUID) -> str:
-        from app.config.settings import settings
-
-        base_folder = (settings.CLOUDINARY_FOLDER or "tour-ceylon").strip("/")
-        if owner_type == MediaOwnerType.LISTING:
-            return f"{base_folder}/listings/{owner_id}"
-        return f"{base_folder}/packages/{owner_id}"
+    def _key_kind(self, owner_type: MediaOwnerType) -> str:
+        return "listings" if owner_type == MediaOwnerType.LISTING else "packages"
 
     def _update_owner_cover(self, owner_type: MediaOwnerType, owner, media_id: UUID | None) -> None:
         if owner_type == MediaOwnerType.LISTING:
@@ -261,12 +277,12 @@ class MediaService:
         else:
             raise NotImplementedError("Not implemented")
 
-    def _cleanup_uploaded_assets(self, public_ids: list[str]) -> None:
-        for public_id in public_ids:
+    def _cleanup_uploaded_assets(self, keys: list[str]) -> None:
+        for key in keys:
             try:
-                delete_image(public_id)
-            except CloudinaryIntegrationError:
-                continue
+                storage.delete(key)
+            except StorageError:
+                logger.warning("Failed to clean up uploaded storage object %s", key, exc_info=True)
 
     def _build_owner_response(self, owner) -> dict:
         return {
@@ -275,5 +291,14 @@ class MediaService:
             "gallery": owner.gallery,
         }
 
-    def _is_legacy_public_id(self, public_id: str) -> bool:
-        return public_id.startswith("legacy/")
+    @staticmethod
+    def _is_r2_url(url: str | None) -> bool:
+        base = (settings.R2_PUBLIC_BASE_URL or "").rstrip("/")
+        return bool(base and url and url.startswith(base + "/"))
+
+    def _owns_stored_object(self, storage_key: str, secure_url: str | None = None) -> bool:
+        # Legacy rows (Cloudinary-hosted URLs) share this table with R2 rows; only rows
+        # whose URL is served from our R2 domain have an object we may delete.
+        if storage_key.startswith(self.NON_OWNED_KEY_PREFIXES):
+            return False
+        return self._is_r2_url(secure_url)

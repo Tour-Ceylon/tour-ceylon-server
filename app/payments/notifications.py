@@ -14,6 +14,13 @@ def _send_paid_notice_sync(notice) -> None:
         elif notice.kind == "booking_inquiry":
             email_provider.send_inquiry_payment_received(notice)
             email_provider.send_inquiry_payment_team_alert(notice)
+        elif notice.kind == "vendor_settlement":
+            logger.info(
+                "Vendor commission settlement %s paid (%s %s)",
+                notice.booking_reference,
+                notice.currency,
+                notice.amount,
+            )
         else:
             email_provider.send_transport_payment_received(notice)
     except Exception:  # an email problem must never undo a payment

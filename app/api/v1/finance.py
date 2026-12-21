@@ -3,16 +3,22 @@ from __future__ import annotations
 
 from collections import defaultdict
 from decimal import Decimal
+import hashlib
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db, require_role
 from app.config.settings import settings
+from app.integrations.cloudinary import (
+    CloudinaryIntegrationError,
+    build_finance_slip_folder,
+    upload_document,
+)
 from app.models.bookingInquiry import BookingInquiry
 from app.models.enum import UserRole
 from app.models.listing import Listing
@@ -52,8 +58,10 @@ class PayHereSettlementBody(BaseModel):
 class BankDepositSettlementBody(BaseModel):
     currency: str = Field(default="LKR", min_length=3, max_length=3)
     amount: Decimal = Field(..., gt=0)
-    bank_reference: str = Field(..., min_length=2, max_length=120)
+    bank_reference: Optional[str] = Field(default=None, max_length=120)
+    transfer_date: Optional[str] = Field(default=None, max_length=16)
     receipt_url: Optional[str] = Field(default=None, max_length=500)
+    receipt_sha256: Optional[str] = Field(default=None, max_length=64)
     notes: Optional[str] = Field(default=None, max_length=1000)
 
 
@@ -66,12 +74,60 @@ class AdminCreatePayoutBody(BaseModel):
 
 class AdminMarkPayoutPaidBody(BaseModel):
     bank_reference: str = Field(..., min_length=2, max_length=120)
+    receipt_url: Optional[str] = Field(default=None, max_length=500)
+    receipt_sha256: Optional[str] = Field(default=None, max_length=64)
     notes: Optional[str] = Field(default=None, max_length=1000)
 
 
 class AdminReviewSettlementBody(BaseModel):
     approve: bool
+    verified_amount: Optional[Decimal] = Field(default=None, gt=0)
+    bank_reference: Optional[str] = Field(default=None, max_length=120)
     notes: Optional[str] = Field(default=None, max_length=1000)
+
+
+_ALLOWED_SLIP_CONTENT_TYPES = {
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "application/pdf",
+}
+_MAX_SLIP_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _validate_and_hash_slip_upload(upload: UploadFile) -> tuple[bytes, str, str]:
+    """Validate an uploaded bank slip (JPG/PNG/WebP/PDF via magic bytes, <=10MB) and compute SHA-256."""
+    ct = (upload.content_type or "").split(";")[0].strip().lower()
+    if ct not in _ALLOWED_SLIP_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unsupported slip file type. Please upload a JPG, PNG, WebP, or PDF file.",
+        )
+    file_bytes = upload.file.read(_MAX_SLIP_BYTES + 1)
+    if not file_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Uploaded bank slip file is empty.",
+        )
+    if len(file_bytes) > _MAX_SLIP_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Bank slip file exceeds the 10 MB limit.",
+        )
+    is_valid_magic = (
+        file_bytes.startswith(b"\xff\xd8\xff")
+        or file_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        or file_bytes.startswith(b"%PDF-")
+        or (len(file_bytes) >= 12 and file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WEBP")
+    )
+    if not is_valid_magic:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="File content does not match a valid JPEG, PNG, WebP, or PDF receipt.",
+        )
+    sha256_hex = hashlib.sha256(file_bytes).hexdigest()
+    return file_bytes, sha256_hex, (upload.filename or "bank-slip")
 
 
 def _serialize_bank(b) -> Optional[Dict[str, Any]]:
@@ -101,12 +157,31 @@ _LISTING_TYPE_LABELS = {
 
 _PAYMENT_TYPE_LABELS = {
     "online_earning": "Online Payment",
+    "refund_reversal": "Online Refund",
     "online_refund_reversal": "Online Refund",
     "onsite_commission_due": "Pay at Property",
     "payout_debit": "Bank Payout",
     "commission_settlement_payhere": "Commission Settlement",
     "commission_settlement_bank": "Commission Settlement",
 }
+
+
+def require_approved_vendor_or_admin(current_user: User = Depends(get_current_user)) -> User:
+    role_val = getattr(current_user.role, "value", current_user.role)
+    role_upper = str(role_val or "").strip().upper()
+    if role_upper == UserRole.ADMIN.value:
+        return current_user
+    if role_upper == UserRole.VENDOR.value:
+        if (getattr(current_user, "vendor_status", None) or "").strip().lower() != "approved":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: Vendor account must be approved.",
+            )
+        return current_user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Forbidden: Vendor or Admin role required.",
+    )
 
 
 def _resolve_vendor_ledger_context(
@@ -221,7 +296,7 @@ def _resolve_vendor_ledger_context(
         }
 
         # Aggregate per-listing revenue & payout breakdown for booking ledger rows
-        if row.entry_type in ("online_earning", "online_refund_reversal", "onsite_commission_due") and listing_title:
+        if row.entry_type in ("online_earning", "refund_reversal", "online_refund_reversal", "onsite_commission_due") and listing_title:
             cur = (row.currency or "LKR").upper()
             key = (listing_id_str or listing_title, cur)
             b = buckets.get(key)
@@ -256,10 +331,13 @@ def _resolve_vendor_ledger_context(
                     b["pending_escrow"] += amt
                 else:
                     b["available_amount"] += amt
-            elif row.entry_type == "online_refund_reversal":
+            elif row.entry_type in ("refund_reversal", "online_refund_reversal"):
                 b["gross_total"] -= gross
                 b["net_earning"] += amt  # negative
-                b["available_amount"] += amt
+                if avail_ts > now:
+                    b["pending_escrow"] += amt
+                else:
+                    b["available_amount"] += amt
             elif row.entry_type == "onsite_commission_due":
                 b["booking_refs"].add(ref_key)
                 b["onsite_refs"].add(ref_key)
@@ -280,7 +358,7 @@ def _resolve_vendor_ledger_context(
                 "gross_total": float(finance_svc._money(max(Decimal("0"), b["gross_total"]))),
                 "net_earning": float(finance_svc._money(b["net_earning"])),
                 "commission_owed": float(finance_svc._money(b["commission_owed"])),
-                "pending_escrow": float(finance_svc._money(b["pending_escrow"])),
+                "pending_escrow": float(finance_svc._money(max(Decimal("0"), b["pending_escrow"]))),
                 "available_amount": float(finance_svc._money(max(Decimal("0"), b["available_amount"]))),
             }
         )
@@ -327,6 +405,8 @@ def _serialize_payout(p: VendorPayout, vendor: Optional[User] = None) -> Dict[st
         "status": p.status,
         "bank_snapshot": p.bank_snapshot,
         "bank_reference": p.bank_reference,
+        "receipt_url": getattr(p, "receipt_url", None),
+        "receipt_sha256": getattr(p, "receipt_sha256", None),
         "notes": p.notes,
         "paid_at": p.paid_at.isoformat() if p.paid_at else None,
         "created_at": p.created_at.isoformat() if p.created_at else None,
@@ -345,7 +425,9 @@ def _serialize_settlement(s: VendorCommissionSettlement, vendor: Optional[User] 
         "method": s.method,
         "status": s.status,
         "bank_reference": s.bank_reference,
+        "transfer_date": getattr(s, "transfer_date", None),
         "receipt_url": s.receipt_url,
+        "receipt_sha256": getattr(s, "receipt_sha256", None),
         "notes": s.notes,
         "paid_at": s.paid_at.isoformat() if s.paid_at else None,
         "reviewed_at": s.reviewed_at.isoformat() if s.reviewed_at else None,
@@ -361,7 +443,7 @@ def get_vendor_finance_summary(
     limit: int = Query(50, ge=1, le=200),
     vendor_id: Optional[UUID] = Query(default=None),
     listing_id: Optional[UUID] = Query(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     """Live per-currency vendor balances (Pending Escrow, Available, Commission Owed, Paid Out) + ledger.
@@ -447,7 +529,7 @@ def get_vendor_finance_summary(
 
 @router.get("/vendor/bank-account")
 def get_vendor_bank_account(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     return {"bank_account": _serialize_bank(finance_svc.get_vendor_bank_account(db, current_user.id))}
@@ -456,7 +538,7 @@ def get_vendor_bank_account(
 @router.put("/vendor/bank-account")
 def upsert_vendor_bank_account(
     body: BankAccountUpsertBody,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     acct = finance_svc.upsert_vendor_bank_account(db, current_user.id, body.model_dump())
@@ -507,7 +589,7 @@ def _resolve_portal_settlement_urls(
 def start_payhere_commission_settlement(
     body: PayHereSettlementBody,
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
@@ -551,10 +633,55 @@ def start_payhere_commission_settlement(
     }
 
 
+@router.post("/vendor/settle-commission/upload-slip", status_code=status.HTTP_201_CREATED)
+def upload_incoming_commission_slip(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_approved_vendor_or_admin),
+    db: Session = Depends(get_db),
+):
+    """Upload an INCOMING bank deposit slip (vendor -> Travel Ready Tours commission payment).
+
+    Stored cleanly under `{CLOUDINARY_FOLDER}/finance-slips/incoming/{YYYY-MM}/{vendor_id}`
+    and checked via SHA-256 fingerprint to prevent reusing an old bank slip.
+    """
+    file_bytes, sha256_hex, filename = _validate_and_hash_slip_upload(file)
+
+    dup_file = (
+        db.query(VendorCommissionSettlement)
+        .filter(
+            VendorCommissionSettlement.receipt_sha256 == sha256_hex,
+            VendorCommissionSettlement.status.in_(("submitted", "verified", "paid")),
+        )
+        .first()
+    )
+    if dup_file is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This bank slip image/PDF was already submitted under {dup_file.reference}. Please upload the slip for your new transfer.",
+        )
+
+    folder = build_finance_slip_folder("incoming", current_user.id)
+    try:
+        uploaded = upload_document(file_bytes, folder=folder)
+    except CloudinaryIntegrationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not upload bank slip right now: {exc}",
+        ) from exc
+
+    return {
+        "receipt_url": uploaded["secure_url"],
+        "receipt_sha256": sha256_hex,
+        "filename": filename,
+        "folder": folder,
+        "direction": "incoming",
+    }
+
+
 @router.post("/vendor/settle-commission/bank-deposit", status_code=status.HTTP_201_CREATED)
 def submit_bank_deposit_commission_settlement(
     body: BankDepositSettlementBody,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
     """Vendor submits a bank deposit reference / receipt URL for staff verification."""
@@ -564,7 +691,9 @@ def submit_bank_deposit_commission_settlement(
         currency=body.currency,
         amount=body.amount,
         bank_reference=body.bank_reference,
+        transfer_date=body.transfer_date,
         receipt_url=body.receipt_url,
+        receipt_sha256=body.receipt_sha256,
         notes=body.notes,
     )
     return {"settlement": _serialize_settlement(settlement, current_user)}
@@ -606,6 +735,40 @@ def create_admin_payout(body: AdminCreatePayoutBody, db: Session = Depends(get_d
     return {"payout": _serialize_payout(payout, vendor)}
 
 
+@router.post("/admin/payouts/upload-slip", status_code=status.HTTP_201_CREATED)
+def upload_outgoing_payout_slip(
+    vendor_id: UUID = Form(...),
+    file: UploadFile = File(...),
+    admin_user: User = Depends(require_role([UserRole.ADMIN])),
+    db: Session = Depends(get_db),
+):
+    """Upload an OUTGOING CEFT payout slip (Travel Ready Tours -> vendor bank transfer).
+
+    Stored separately under `{CLOUDINARY_FOLDER}/finance-slips/outgoing/{YYYY-MM}/{vendor_id}`.
+    """
+    vendor = db.get(User, vendor_id)
+    if vendor is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vendor not found.")
+
+    file_bytes, sha256_hex, filename = _validate_and_hash_slip_upload(file)
+    folder = build_finance_slip_folder("outgoing", vendor_id)
+    try:
+        uploaded = upload_document(file_bytes, folder=folder)
+    except CloudinaryIntegrationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not upload payout slip right now: {exc}",
+        ) from exc
+
+    return {
+        "receipt_url": uploaded["secure_url"],
+        "receipt_sha256": sha256_hex,
+        "filename": filename,
+        "folder": folder,
+        "direction": "outgoing",
+    }
+
+
 @router.patch("/admin/payouts/{payout_id}/mark-paid")
 def mark_admin_payout_paid(
     payout_id: UUID,
@@ -618,6 +781,8 @@ def mark_admin_payout_paid(
         payout_id,
         admin_user,
         bank_reference=body.bank_reference,
+        receipt_url=body.receipt_url,
+        receipt_sha256=body.receipt_sha256,
         notes=body.notes,
     )
     vendor = db.get(User, payout.vendor_id)
@@ -652,6 +817,8 @@ def review_admin_settlement(
         settlement_id,
         admin_user,
         approve=body.approve,
+        verified_amount=body.verified_amount,
+        bank_reference=body.bank_reference,
         notes=body.notes,
     )
     vendor = db.get(User, settlement.vendor_id)

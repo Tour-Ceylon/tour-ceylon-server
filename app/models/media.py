@@ -5,7 +5,7 @@ from app.models.enum import MediaAssetStatus, MediaOwnerType
 
 
 class MediaAsset(Base, UUIDMixin, TimestampMixin):
-    """Centralized media metadata for Cloudinary-backed assets."""
+    """Centralized media metadata for stored (R2) assets."""
 
     __tablename__ = "media_assets"
 
@@ -15,7 +15,7 @@ class MediaAsset(Base, UUIDMixin, TimestampMixin):
         index=True,
     )
     owner_id = Column(UUID(as_uuid=True), nullable=False, index=True)
-    cloudinary_public_id = Column(String, nullable=False, unique=True)
+    storage_key = Column(String, nullable=False, unique=True)
     secure_url = Column(String, nullable=False)
     resource_type = Column(String, nullable=False, default="image")
     format = Column(String, nullable=True)

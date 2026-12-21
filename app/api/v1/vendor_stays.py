@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.config.database import get_db
-from app.integrations.cloudinary import CloudinaryIntegrationError, upload_image
+from app.integrations import storage
+from app.integrations.storage import StorageError
 from app.models.enum import StayBookingStatus, UserRole
 from app.models.user import User
 from app.repositories.stay_repo import StayRepository
@@ -104,7 +105,7 @@ def patch_stay_property(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except CloudinaryIntegrationError as exc:
+    except StorageError as exc:
         repo.db.rollback()
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Failed to upload stay images") from exc
     except SQLAlchemyError as exc:
@@ -127,7 +128,7 @@ async def upload_stay_images(
     files: list[UploadFile] = File(...),
     current_user: User = Depends(require_stay_vendor),
 ):
-    """DATA-5: upload room / property photos to Cloudinary straight away and return their URLs.
+    """DATA-5: upload room / property photos to storage straight away and return their URLs.
 
     The portal then saves the property with URLs only, instead of packing every photo into the
     save request as a base64 data URL (up to 10 x ~1.5 MB per room).
@@ -137,7 +138,6 @@ async def upload_stay_images(
     if len(files) > MAX_UPLOAD_IMAGES:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Send at most {MAX_UPLOAD_IMAGES} images at a time")
 
-    folder = f"tour-ceylon/vendor-stays/{current_user.id}"
     uploaded: list[dict] = []
     for upload in files:
         if (upload.content_type or "").lower() not in ALLOWED_IMAGE_TYPES:
@@ -159,17 +159,23 @@ async def upload_stay_images(
                 detail=f"{upload.filename or 'File'} content does not match a valid JPEG, PNG, WebP, or GIF image",
             )
         try:
-            result = await run_in_threadpool(upload_image, data, folder)
-        except CloudinaryIntegrationError as exc:
+            ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"}[
+                (upload.content_type or "").lower()
+            ]
+            key = storage.build_key("vendor-stays", current_user.id, ext)
+            result = await run_in_threadpool(storage.put, data, key, (upload.content_type or "").lower())
+        except StorageError as exc:
             logger.error("Stay image upload failed for user %s: %s", current_user.id, exc)
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Failed to upload stay images") from exc
         uploaded.append(
             {
-                "url": result["secure_url"],
-                "cloudinaryPublicId": result["public_id"],
-                "width": result.get("width"),
-                "height": result.get("height"),
-                "bytes": result.get("bytes", len(data)),
+                "url": result.url,
+                "storageKey": result.key,
+                # Deprecated alias of storageKey, kept for the vendor portal contract.
+                "cloudinaryPublicId": result.key,
+                "width": result.width,
+                "height": result.height,
+                "bytes": result.bytes,
             }
         )
     return {"images": uploaded}
@@ -185,7 +191,7 @@ def create_stay_property(
         return repo.create_for_vendor(current_user.id, payload)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except CloudinaryIntegrationError as exc:
+    except StorageError as exc:
         repo.db.rollback()
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Failed to upload stay images") from exc
     except SQLAlchemyError as exc:
@@ -225,7 +231,7 @@ def update_stay_property(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except CloudinaryIntegrationError as exc:
+    except StorageError as exc:
         repo.db.rollback()
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Failed to upload stay images") from exc
     except SQLAlchemyError as exc:
@@ -444,7 +450,7 @@ def update_property_booking_status(
     """Confirm / cancel a stay booking. Vendors only reach their own property; admins reach any."""
     from app.models.booking import Booking
     from app.models.bookingInquiry import BookingInquiry
-    from app.models.enum import BookingStatus
+    from app.models.enum import BookingStatus, InquiryStatus
     from app.models.stay import StayBooking
     from app.services.booking_inquiry_service import BookingInquiryService
 
@@ -465,9 +471,7 @@ def update_property_booking_status(
 
     if new_status == StayBookingStatus.CANCELLED:
         if inquiry is not None:
-            inquiry.status = "cancelled"
-            db.commit()
-            BookingInquiryService(db)._release_stay_bookings(inquiry)
+            BookingInquiryService(db).transition_status(inquiry, InquiryStatus.CANCELLED)
         else:
             stay_booking.status = StayBookingStatus.CANCELLED
             parent = db.query(Booking).filter(Booking.id == stay_booking.booking_id).first()

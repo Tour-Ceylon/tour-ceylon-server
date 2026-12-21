@@ -1887,5 +1887,83 @@ www.trt.lk
             logger.error("Failed to send release/refund email for %s: %s", getattr(notice, "booking_reference", "?"), str(e))
             return False
 
+    def send_guest_no_show_alert(
+        self,
+        *,
+        guest_email: str,
+        guest_name: str,
+        booking_reference: str,
+        listing_title: str,
+        service_dates: str,
+        total_display: str,
+    ) -> bool:
+        """Booking.com-style No-Show verification alert sent immediately to the guest.
+
+        Protects against fraudulent no-show reports: if the guest DID stay or attend,
+        they can reply or email info@trt.lk immediately so support can verify and intervene.
+        """
+        if not guest_email:
+            return False
+        if not self.smtp_configured:
+            logger.warning("SMTP not configured - cannot send guest no-show alert for %s", booking_reference)
+            return False
+        try:
+            safe_name = (guest_name or "Valued Guest").strip()
+            support_email = getattr(settings, "INQUIRY_EMAIL", None) or "info@trt.lk"
+
+            msg = MIMEMultipart("alternative")
+            msg["From"] = self.email_from
+            msg["To"] = guest_email
+            msg["Reply-To"] = support_email
+            msg["Subject"] = f"Booking marked as No-Show — Did you stay/attend? (REF: {booking_reference})"
+
+            plain_body = (
+                f"Dear {safe_name},\n\n"
+                f"Our partner ({listing_title}) has reported that you did not arrive for your Pay-at-Property "
+                f"booking {booking_reference} ({service_dates}, {total_display}), so it has been marked as a No-Show.\n\n"
+                "- If you did NOT arrive: No action is needed. Your reservation has been closed with no charge from Travel Ready Tours.\n"
+                f"- If you DID stay or attend: Please reply directly to this email or write to {support_email} "
+                f"with your booking reference ({booking_reference}) right away so our team can verify your booking.\n\n"
+                "Warm regards,\nTravel Ready Tours Team"
+            )
+            content_html = f"""
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">Dear {_escape_html(safe_name)},</p>
+              <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">
+                Our partner (<strong>{_escape_html(listing_title)}</strong>) has reported that you did not arrive for your
+                Pay-at-Property booking, and it has been marked as a <strong>No-Show</strong>.
+              </p>
+              {_render_table([
+                  ("Booking reference", booking_reference),
+                  ("Property / Service", listing_title),
+                  ("Dates", service_dates),
+                  ("Booking total", total_display),
+              ])}
+              <div style="margin:20px 0;padding:16px 18px;background:#fff8eb;border:1px solid #f5d08a;border-radius:10px;">
+                <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#92400e;">Did you actually stay or attend?</p>
+                <p style="margin:0;font-size:13px;line-height:1.7;color:#78350f;">
+                  If you <strong>did stay or attend</strong>, please reply directly to this email or contact
+                  <a href="mailto:{_escape_html(support_email)}" style="color:#92400e;font-weight:700;">{_escape_html(support_email)}</a>
+                  with reference <strong>{_escape_html(booking_reference)}</strong> so our team can verify your reservation immediately.
+                </p>
+              </div>
+              <p style="margin:14px 0 0;font-size:13px;line-height:1.7;color:#6b6257;">
+                If you were unable to travel and did not arrive, no action is needed — your reservation has been closed with no charge from Travel Ready Tours.
+              </p>
+              <p style="margin:24px 0 0;font-size:15px;line-height:1.9;">Warm regards,<br />Travel Ready Tours Team</p>
+            """
+            html_body = _build_email_shell(
+                overline="Travel Ready Tours · Booking Verification",
+                title="No-Show Reported for Your Booking",
+                content_html=content_html,
+            )
+            msg.attach(MIMEText(plain_body, "plain"))
+            msg.attach(MIMEText(html_body, "html"))
+            self._send_message_smtp(msg)
+            logger.info("Sent guest no-show verification alert for %s to %s", booking_reference, guest_email)
+            return True
+        except Exception as e:
+            logger.error("Failed to send guest no-show alert for %s: %s", booking_reference, str(e))
+            return False
+
 
 email_provider = EmailProvider()

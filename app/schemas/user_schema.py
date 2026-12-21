@@ -127,12 +127,14 @@ class UserListResponse(BaseModel):
 class UserSearchParams(BaseModel):
     """Schema for user search parameters"""
     email: Optional[str] = None
+    name: Optional[str] = None
+    query: Optional[str] = None
     role: Optional[UserRole] = None
     country: Optional[str] = None
     is_active: Optional[bool] = None
     vendor_status: Optional[str] = None
-    page: int = 1
-    per_page: int = 20
+    page: int = Field(default=1, ge=1)
+    per_page: int = Field(default=20, ge=1, le=100)
 
     @field_validator("role", mode="before")
     @classmethod

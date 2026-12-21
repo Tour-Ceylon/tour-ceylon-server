@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.enum import StayBookingStatus, StayRoomBlockStatus, StayRoomBlockType
 
@@ -93,6 +93,16 @@ class StayRoomUnitResponse(BaseModel):
     floor: str | None = None
     room_name: str | None = Field(default=None, alias="roomName")
     status: str
+    metadata_json: dict = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("metadata_json", "metadata"),
+        serialization_alias="metadata",
+    )
+
+    @field_validator("metadata_json", mode="before")
+    @classmethod
+    def _unit_metadata_never_null(cls, value):
+        return value or {}
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True, serialize_by_alias=True)
 
@@ -106,16 +116,39 @@ class StayRoomTypeResponse(BaseModel):
     max_guests: str | None = Field(default=None, alias="maxGuests")
     base_price: Decimal | None = Field(default=None, alias="basePrice")
     currency: str
+    smoking: bool | None = None
+    guest_access: bool | None = Field(default=None, alias="guestAccess")
     bed_configuration: dict = Field(alias="bedConfiguration")
     bathroom: dict
     discounts: list[dict]
     images: list[dict] = Field(default_factory=list)
+    metadata_json: dict = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("metadata_json", "metadata"),
+        serialization_alias="metadata",
+    )
     room_units: list[StayRoomUnitResponse] = Field(default_factory=list, alias="roomUnits")
 
     @field_validator("images", mode="before")
     @classmethod
     def _images_never_null(cls, value):
         return value or []
+
+    @field_validator("metadata_json", mode="before")
+    @classmethod
+    def _metadata_never_null(cls, value):
+        return value or {}
+
+    @model_validator(mode="after")
+    def _hydrate_flags_from_metadata(self):
+        meta = self.metadata_json or {}
+        if self.smoking is None and "smoking" in meta:
+            self.smoking = bool(meta["smoking"]) if meta["smoking"] is not None else None
+        if self.guest_access is None:
+            raw_access = meta.get("guest_access", meta.get("guestAccess"))
+            if raw_access is not None:
+                self.guest_access = bool(raw_access)
+        return self
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True, serialize_by_alias=True)
 
@@ -188,6 +221,8 @@ class StayRoomTypeCreate(BaseModel):
     max_guests: int | None = Field(default=None, alias="maxGuests", ge=1)
     base_price: Decimal | None = Field(default=None, alias="basePrice", ge=0)
     currency: str = "LKR"
+    smoking: bool | None = None
+    guest_access: bool | None = Field(default=None, alias="guestAccess")
     bed_configuration: dict = Field(default_factory=dict, alias="bedConfiguration")
     bathroom: dict = Field(default_factory=dict)
     discounts: list[dict] = Field(default_factory=list)
@@ -205,6 +240,8 @@ class StayRoomTypeUpdate(BaseModel):
     max_guests: int | None = Field(default=None, alias="maxGuests", ge=1)
     base_price: Decimal | None = Field(default=None, alias="basePrice", ge=0)
     currency: str | None = None
+    smoking: bool | None = None
+    guest_access: bool | None = Field(default=None, alias="guestAccess")
     bed_configuration: dict | None = Field(default=None, alias="bedConfiguration")
     bathroom: dict | None = None
     discounts: list[dict] | None = None
@@ -345,7 +382,7 @@ class StayBookingItemCreate(BaseModel):
 
 
 class StayBookingCreate(BaseModel):
-    user_id: UUID = Field(alias="userId")
+    user_id: UUID | None = Field(default=None, alias="userId")
     property_id: UUID = Field(alias="propertyId")
     check_in_date: date = Field(alias="checkInDate")
     check_out_date: date = Field(alias="checkOutDate")
