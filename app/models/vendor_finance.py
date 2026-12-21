@@ -102,6 +102,8 @@ class VendorPayout(Base):
     status = Column(String(20), nullable=False, default="pending", index=True)
     bank_snapshot = Column(_JSON_TYPE, nullable=True)
     bank_reference = Column(String(120), nullable=True)
+    receipt_url = Column(String(500), nullable=True)
+    receipt_sha256 = Column(String(64), nullable=True, index=True)
     notes = Column(Text, nullable=True)
     paid_by = Column(Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     paid_at = Column(DateTime(timezone=True), nullable=True)
@@ -127,7 +129,9 @@ class VendorCommissionSettlement(Base):
     # pending | submitted | verified | rejected | paid | failed | cancelled
     status = Column(String(24), nullable=False, default="pending", index=True)
     bank_reference = Column(String(120), nullable=True)
+    transfer_date = Column(String(16), nullable=True)
     receipt_url = Column(String(500), nullable=True)
+    receipt_sha256 = Column(String(64), nullable=True, index=True)
     notes = Column(Text, nullable=True)
     reviewed_by = Column(Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     reviewed_at = Column(DateTime(timezone=True), nullable=True)

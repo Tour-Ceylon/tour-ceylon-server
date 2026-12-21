@@ -142,6 +142,7 @@ class TourDetailBase(BaseModel):
     what_to_bring: list[str] = Field(default_factory=list)
     child_policy: str | None = None
     accessibility_info: str | None = None
+    pricing_config: dict | None = None
 
     @field_validator(
         "itinerary_highlights",
@@ -185,6 +186,7 @@ class TourDetailUpdate(BaseModel):
     what_to_bring: list[str] | None = None
     child_policy: str | None = None
     accessibility_info: str | None = None
+    pricing_config: dict | None = None
 
 
 class TourDetailResponse(TourDetailBase):

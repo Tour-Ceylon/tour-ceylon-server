@@ -46,7 +46,6 @@ from app.models.wishlist import Wishlist
 __all__ = [
     "ActivityDetail",
     "AvailabilityCalendar",
-    "AddOn",
     "AdminSettings",
     "Booking",
     "Bookings",
@@ -74,8 +73,6 @@ __all__ = [
     "MediaAsset",
     "StorageUrlRewriteLog",
     "PaymentTransaction",
-    "Package",
-    "PackageAddOn",
     "PricingRule",
     "Review",
     "SafariDetail",

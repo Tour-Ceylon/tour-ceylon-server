@@ -102,6 +102,7 @@ class AdminTourDetail(BaseModel):
     what_to_bring: list[str] = Field(default_factory=list, alias="whatToBring")
     child_policy: str | None = Field(default=None, alias="childPolicy")
     accessibility_info: str | None = Field(default=None, alias="accessibilityInfo")
+    pricing_config: dict | None = Field(default=None, alias="pricingConfig")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
@@ -120,6 +121,16 @@ class AdminTourDetail(BaseModel):
         if value is None:
             return []
         return value
+
+
+    @field_validator("pricing_config", mode="before")
+    @classmethod
+    def validate_pricing_config(cls, value):
+        if value is None:
+            return None
+        from app.services.tour_pricing_engine import validate_tour_pricing_config
+
+        return validate_tour_pricing_config(value)
 
 
 class AdminSafariDetail(BaseModel):

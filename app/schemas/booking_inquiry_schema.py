@@ -199,6 +199,11 @@ class PublicCartLine(BaseModel):
     price: Decimal
     base_currency: str = Field("USD", alias="baseCurrency")
     selected_rooms: list[Any] | None = Field(None, alias="selectedRooms")
+    booking_unit: str | None = Field(None, alias="bookingUnit")
+    variant_id: str | None = Field(None, alias="variantId")
+    variant_name: str | None = Field(None, alias="variantName")
+    passengers: int | None = None
+    hotel_tier_id: str | None = Field(None, alias="hotelTierId")
 
 
 class BookingInquiryPublicView(BaseModel):
@@ -236,6 +241,7 @@ class BookingInquiryDetailed(BookingInquiryBase):
     vendor_role: str | None = Field(None, alias="vendorRole")
     # Latest online payment status (initiated, pending, succeeded, ...), or None if never started.
     payment_status: str | None = None
+    booking_id: UUID | None = None
     
     model_config = ConfigDict(
         from_attributes=True,

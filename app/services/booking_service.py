@@ -15,6 +15,7 @@ from app.models.bookingTraveler import BookingTraveler
 from app.models.bookingStatusHistory import BookingStatusHistory
 from app.models.paymentTransactionHistory import PaymentTransaction
 from app.models.enum import (
+    AvailabilityStatus,
     BookingStatus,
     CurrencyCode,
     PaymentMethod,
@@ -184,6 +185,16 @@ class BookingService:
             nights=nights_list,
         )
 
+    @staticmethod
+    def _extract_from_price(listing: Listing) -> Decimal:
+        raw = getattr(listing, "from_price", None)
+        if isinstance(raw, dict):
+            raw = raw.get("amount")
+        try:
+            return Decimal(str(raw if raw is not None else 0))
+        except Exception:
+            return Decimal("0")
+
     def _resolve_item_pricing(
         self,
         item: Any,
@@ -197,6 +208,7 @@ class BookingService:
         """
         nights = Decimal(str(max(1, (check_out - check_in).days))) if listing.listing_type in (ListingType.HOTEL, ListingType.STAY) else Decimal("1")
         quantity = Decimal(str(max(1, getattr(item, "quantity", 1) or 1)))
+        fallback_from_price = self._extract_from_price(listing)
 
         if listing.listing_type in (ListingType.HOTEL, ListingType.STAY):
             property_record = self.db.query(StayProperty).filter(StayProperty.listing_id == item.listing_id).first()
@@ -224,10 +236,10 @@ class BookingService:
                             ).first()
                         if not rt:
                             rt = property_record.room_types[0]
-                        rate = Decimal(str(rt.base_price or listing.from_price or 0))
+                        rate = Decimal(str(rt.base_price)) if rt.base_price is not None else fallback_from_price
                         total_stay_price += rate * qty * nights
                         total_stay_qty += qty
-                    unit_price = (total_stay_price / total_stay_qty / nights).quantize(Decimal("0.01")) if total_stay_qty > 0 else Decimal(str(listing.from_price or 0))
+                    unit_price = (total_stay_price / total_stay_qty / nights).quantize(Decimal("0.01")) if total_stay_qty > 0 else fallback_from_price
                     total_price = total_stay_price.quantize(Decimal("0.01"))
                     return unit_price, total_price
                 else:
@@ -242,11 +254,12 @@ class BookingService:
                             pass
                     if not rt:
                         rt = property_record.room_types[0]
-                    unit_price = Decimal(str(rt.base_price or listing.from_price or 0)).quantize(Decimal("0.01"))
+                    raw_rate = Decimal(str(rt.base_price)) if rt.base_price is not None else fallback_from_price
+                    unit_price = raw_rate.quantize(Decimal("0.01"))
                     total_price = (unit_price * quantity * nights).quantize(Decimal("0.01"))
                     return unit_price, total_price
             else:
-                unit_price = Decimal(str(listing.from_price or 0)).quantize(Decimal("0.01"))
+                unit_price = fallback_from_price.quantize(Decimal("0.01"))
                 total_price = (unit_price * quantity * nights).quantize(Decimal("0.01"))
                 return unit_price, total_price
         else:
@@ -256,11 +269,11 @@ class BookingService:
                 variant = self.db.query(ListingVariant).filter(ListingVariant.id == variant_id).first()
                 if variant and variant.pricing_rules:
                     rule = next((r for r in variant.pricing_rules if getattr(r, 'is_active', True)), None)
-                    unit_price = Decimal(str(rule.amount)) if rule else Decimal(str(listing.from_price or 0))
+                    unit_price = Decimal(str(rule.amount)) if rule else fallback_from_price
                 else:
-                    unit_price = Decimal(str(listing.from_price or 0))
+                    unit_price = fallback_from_price
             else:
-                unit_price = Decimal(str(listing.from_price or 0))
+                unit_price = fallback_from_price
 
             unit_price = unit_price.quantize(Decimal("0.01"))
             total_price = (unit_price * quantity).quantize(Decimal("0.01"))
@@ -638,7 +651,11 @@ class BookingService:
                             total_capacity=cap,
                             reserved_capacity=item.quantity,
                             available_capacity=cap - item.quantity,
-                            available_status="OPEN" if (cap - item.quantity) > 0 else "SOLD_OUT"
+                            available_status=(
+                                AvailabilityStatus.OPEN.value
+                                if (cap - item.quantity) > 0
+                                else AvailabilityStatus.SOLD_OUT.value
+                            ),
                         )
                         self.db.add(avail_cal)
                         self.db.flush()
@@ -648,7 +665,7 @@ class BookingService:
                         avail_cal.available_capacity -= item.quantity
                         avail_cal.reserved_capacity += item.quantity
                         if avail_cal.available_capacity == 0:
-                            avail_cal.available_status = "SOLD_OUT"
+                            avail_cal.available_status = AvailabilityStatus.SOLD_OUT.value
                 else:
                     # Item without variant_id: check listing capacity if configured
                     listing_cap = getattr(listing, "capacity_max", None)
@@ -812,7 +829,7 @@ class BookingService:
                             avail_cal.reserved_capacity = max(0, avail_cal.reserved_capacity - item.quantity)
                             avail_cal.available_capacity = min(avail_cal.total_capacity, avail_cal.available_capacity + item.quantity)
                             if avail_cal.available_capacity > 0:
-                                avail_cal.available_status = "OPEN"
+                                avail_cal.available_status = AvailabilityStatus.OPEN.value
 
             released_count += 1
 

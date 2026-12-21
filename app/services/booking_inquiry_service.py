@@ -352,6 +352,13 @@ class BookingInquiryService:
         lines = []
         for raw in db_inquiry.cart_items or []:
             item = dict(raw)
+            raw_passengers = item.get("passengers")
+            passengers_val = None
+            if raw_passengers is not None:
+                try:
+                    passengers_val = int(raw_passengers)
+                except (ValueError, TypeError):
+                    passengers_val = None
             lines.append(PublicCartLine(
                 listingId=str(item.get("listing_id") or item.get("listingId") or ""),
                 title=str(item.get("title") or "Booking"),
@@ -361,6 +368,11 @@ class BookingInquiryService:
                 price=Decimal(str(item.get("price") or 0)),
                 baseCurrency=str(item.get("base_currency") or item.get("baseCurrency") or "USD"),
                 selectedRooms=item.get("selected_rooms") or item.get("selectedRooms"),
+                bookingUnit=item.get("booking_unit") or item.get("bookingUnit"),
+                variantId=str(item.get("variant_id") or item.get("variantId")) if (item.get("variant_id") or item.get("variantId")) else None,
+                variantName=item.get("variant_name") or item.get("variantName"),
+                passengers=passengers_val,
+                hotelTierId=str(item.get("hotel_tier_id") or item.get("hotelTierId")) if (item.get("hotel_tier_id") or item.get("hotelTierId")) else None,
             ))
         subtotal = Decimal(str(db_inquiry.subtotal))
         total = Decimal(str(db_inquiry.total))
@@ -484,69 +496,108 @@ class BookingInquiryService:
             raise
 
     def _validate_pricing(self, inquiry_data: BookingInquiryCreate) -> None:
-        """Validate that cart items pricing is consistent with database authoritative listings (SRV-PRC-02)"""
+        """Validate payment policy and authoritative DB pricing for catalog cart items (SRV-PRC-02)."""
         from app.models.listing import Listing
-        from app.models.stay import StayProperty, StayRoomType
-        from app.models.listingVariant import ListingVariant
+        from app.models.stay import StayProperty
+        from app.payments import pricing as payment_pricing
+        from app.payments.errors import PaymentError
+
+        is_pay_at_property = inquiry_data.payment_method == PaymentMethod.PAY_AT_PROPERTY
 
         for item in inquiry_data.cart_items:
-            # Verify against database listing
+            raw_lid = str(getattr(item, "listing_id", "") or "")
+            # Skip custom quote requests and non-catalog transfer lines
+            if getattr(item, "kind", None) == "quote_request" or raw_lid.lower().startswith("transfer-"):
+                continue
+
             listing = None
+            prop = None
             try:
-                listing = self.db.query(Listing).filter(Listing.id == UUID(str(item.listing_id))).first()
+                lid_uuid = UUID(raw_lid)
+                listing = self.db.query(Listing).filter(Listing.id == lid_uuid).first()
+                prop = (
+                    self.db.query(StayProperty)
+                    .filter((StayProperty.id == lid_uuid) | (StayProperty.listing_id == lid_uuid))
+                    .first()
+                )
+                if listing is None and prop is not None and prop.listing_id:
+                    listing = self.db.query(Listing).filter(Listing.id == prop.listing_id).first()
             except (ValueError, TypeError):
                 pass
 
-            if listing:
-                # If the listing is inactive, reject
-                if hasattr(listing, "is_active") and not listing.is_active:
+            # Enforce StayProperty.payment_policy
+            if is_pay_at_property and prop is not None:
+                policy = (getattr(prop, "payment_policy", None) or "").strip().lower()
+                if policy == "full_online_payment":
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"Listing '{item.title}' is currently unavailable.",
+                        detail=(
+                            f"'{prop.name or item.title}' requires full online payment and "
+                            "does not accept Pay at Property."
+                        ),
                     )
-                # Verify price: price should not be 0 or less than minimum viable price
+
+            if listing is None:
+                continue
+
+            # If the listing is inactive, reject
+            if hasattr(listing, "is_active") and not listing.is_active:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Listing '{item.title}' is currently unavailable.",
+                )
+
+            if item.price <= Decimal("0"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid price for listing '{item.title}'.",
+                )
+
+            # Recompute authoritative line price from DB using app/payments/pricing.py helpers
+            item_dict = item.model_dump() if hasattr(item, "model_dump") else dict(item)
+            currency = str(getattr(item.base_currency, "value", item.base_currency) or "").upper()
+            if not currency:
+                currency = str(getattr(listing.base_currency, "value", listing.base_currency) or "LKR").upper()
+
+            verified = False
+            try:
+                if item_dict.get("selected_rooms") or item_dict.get("selectedRooms"):
+                    nights = payment_pricing.nights_between(
+                        item_dict.get("travel_date") or item_dict.get("travelDate"),
+                        item_dict.get("travel_date_end") or item_dict.get("travelDateEnd"),
+                    )
+                    payment_pricing._price_stay(self.db, listing, item_dict, currency, nights)
+                    verified = True
+                else:
+                    payment_pricing._price_variant_listing(listing, item_dict, currency)
+                    verified = True
+            except PaymentError as exc:
+                if exc.detail != payment_pricing.UNVERIFIABLE:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=exc.detail,
+                    )
+
+            # Fallback for listings without variants/room_types configured: enforce exact/min from_price
+            if not verified:
                 min_price = Decimal("0")
                 from_p = getattr(listing, "from_price", None)
                 if isinstance(from_p, dict):
                     min_price = Decimal(str(from_p.get("amount") or 0))
                 elif isinstance(from_p, (int, float, Decimal)):
                     min_price = Decimal(str(from_p))
-
-                # For stays, verify against room base price if available
-                if getattr(item, "selected_rooms", None) and isinstance(item.selected_rooms, list):
-                    prop = self.db.query(StayProperty).filter(StayProperty.listing_id == listing.id).first()
-                    if prop and prop.room_types:
-                        for sr in item.selected_rooms:
-                            if isinstance(sr, dict):
-                                room_id = sr.get("roomId") or sr.get("id")
-                                if room_id:
-                                    try:
-                                        rt = self.db.query(StayRoomType).filter(
-                                            StayRoomType.property_id == prop.id,
-                                            StayRoomType.id == UUID(str(room_id))
-                                        ).first()
-                                        if rt and rt.base_price:
-                                            min_price = Decimal(str(rt.base_price))
-                                    except (ValueError, TypeError):
-                                        pass
-
-                # If client-provided price deviates to zero or an unreasonable fraction of DB price, reject
-                if item.price <= Decimal("0"):
+                if min_price > Decimal("0") and item.price < (min_price - Decimal("0.01")):
                     raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"Invalid price for listing '{item.title}'.",
-                    )
-                if min_price > Decimal("0") and item.price < (min_price * Decimal("0.2")):
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"Pricing mismatch for '{item.title}'. Database rate is higher than submitted price.",
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=payment_pricing.PRICE_CHANGED,
                     )
 
 
     def latest_payment_statuses(self, inquiry_ids: list) -> dict:
-        """Newest online payment status per inquiry id, in one query; empty if payments cannot be read."""
+        """Newest payment status per inquiry id (online Payment, linked Booking, or on-site ledger)."""
         if not inquiry_ids:
             return {}
+        statuses: dict = {}
         try:
             from app.payments.models import Payment
 
@@ -557,13 +608,56 @@ class BookingInquiryService:
                     .order_by(Payment.created_at.asc())
                     .all()
                 )
-            return {target_id: payment_status for target_id, payment_status in rows}  # later rows win
+            statuses = {target_id: payment_status for target_id, payment_status in rows}  # later rows win
         except Exception as exc:
             logger.warning("Could not read payment statuses for inquiries: %s", exc)
-            return {}
+
+        remaining_ids = [iid for iid in inquiry_ids if statuses.get(iid) != "succeeded"]
+        if remaining_ids:
+            try:
+                from app.models.booking import Booking
+                from app.models.enum import PaymentTransactionStatus
+
+                with self.db.begin_nested():
+                    paid_booking_rows = (
+                        self.db.query(BookingInquiry.id)
+                        .join(Booking, BookingInquiry.booking_id == Booking.id)
+                        .filter(
+                            BookingInquiry.id.in_(remaining_ids),
+                            Booking.payment_status == PaymentTransactionStatus.SUCCEEDED,
+                        )
+                        .all()
+                    )
+                for (iid,) in paid_booking_rows:
+                    statuses[iid] = "succeeded"
+            except Exception as exc:
+                logger.debug("Could not read linked booking payment statuses: %s", exc)
+
+        remaining_ids = [iid for iid in inquiry_ids if statuses.get(iid) != "succeeded"]
+        if remaining_ids:
+            try:
+                from app.models.vendor_finance import VendorLedgerEntry
+
+                with self.db.begin_nested():
+                    onsite_rows = (
+                        self.db.query(VendorLedgerEntry.source_id)
+                        .filter(
+                            VendorLedgerEntry.source_type == "booking_inquiry",
+                            VendorLedgerEntry.source_id.in_(remaining_ids),
+                            VendorLedgerEntry.entry_type == "onsite_commission_due",
+                        )
+                        .all()
+                    )
+                for (iid,) in onsite_rows:
+                    statuses[iid] = "succeeded"
+            except Exception as exc:
+                logger.debug("Could not read onsite ledger payment statuses: %s", exc)
+
+        return statuses
 
     def _latest_payment_status(self, inquiry_id: UUID) -> str | None:
-        """Status of the newest online payment for this inquiry; never lets a payments problem break inquiries."""
+        """Status of the newest payment for this inquiry (online Payment, linked Booking, or on-site ledger)."""
+        latest: str | None = None
         try:
             from app.payments.models import Payment
 
@@ -574,10 +668,52 @@ class BookingInquiryService:
                     .order_by(Payment.created_at.desc())
                     .first()
                 )
-            return row[0] if row else None
+            if row:
+                latest = row[0]
         except Exception as exc:
             logger.warning("Could not read payment status for inquiry %s: %s", inquiry_id, exc)
-            return None
+
+        if latest == "succeeded":
+            return latest
+
+        try:
+            from app.models.booking import Booking
+            from app.models.enum import PaymentTransactionStatus
+
+            with self.db.begin_nested():
+                paid_row = (
+                    self.db.query(BookingInquiry.id)
+                    .join(Booking, BookingInquiry.booking_id == Booking.id)
+                    .filter(
+                        BookingInquiry.id == inquiry_id,
+                        Booking.payment_status == PaymentTransactionStatus.SUCCEEDED,
+                    )
+                    .first()
+                )
+            if paid_row is not None:
+                return "succeeded"
+        except Exception as exc:
+            logger.debug("Could not read linked booking payment status for %s: %s", inquiry_id, exc)
+
+        try:
+            from app.models.vendor_finance import VendorLedgerEntry
+
+            with self.db.begin_nested():
+                onsite_row = (
+                    self.db.query(VendorLedgerEntry.id)
+                    .filter(
+                        VendorLedgerEntry.source_type == "booking_inquiry",
+                        VendorLedgerEntry.source_id == inquiry_id,
+                        VendorLedgerEntry.entry_type == "onsite_commission_due",
+                    )
+                    .first()
+                )
+            if onsite_row is not None:
+                return "succeeded"
+        except Exception as exc:
+            logger.debug("Could not read onsite ledger payment status for %s: %s", inquiry_id, exc)
+
+        return latest
 
     def _convert_to_detailed_response(self, db_inquiry: BookingInquiry) -> BookingInquiryDetailed:
         """Convert database model to detailed response schema"""
@@ -691,6 +827,7 @@ class BookingInquiryService:
             vendor_email=top_vendor_email,
             vendor_role=top_vendor_role,
             payment_status=self._latest_payment_status(db_inquiry.id),
+            booking_id=getattr(db_inquiry, "booking_id", None),
         )
 
     def _auto_provision_stay_bookings(self, db_inquiry: BookingInquiry, confirm: bool = False, *, commit: bool = True) -> None:
@@ -719,7 +856,7 @@ class BookingInquiryService:
         from app.models.listingVariant import ListingVariant
         from app.models.bookingItem import BookingItem
         from app.models.availabilityCalendar import AvailabilityCalendar
-        from app.models.enum import ListingType
+        from app.models.enum import AvailabilityStatus, BookingUnit, ListingType
         from sqlalchemy import func
 
         for item in db_inquiry.cart_items or []:
@@ -948,9 +1085,18 @@ class BookingInquiryService:
                                 continue
                             available_units.append(unit)
 
-                        if not available_units:
-                            logger.warning(f"No available room units for {room_type.name} on {check_in}-{check_out}")
-                            continue
+                        if not available_units or len(available_units) < requested_qty:
+                            logger.warning(
+                                f"Insufficient available room units for {room_type.name} on {check_in}-{check_out} "
+                                f"(needed {requested_qty}, available {len(available_units)})"
+                            )
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail=(
+                                    f"Sorry, '{room_type.name}' does not have {requested_qty} available "
+                                    f"room(s) from {check_in} to {check_out}."
+                                ),
+                            )
 
                         units_to_allocate = available_units[:requested_qty]
                         for unit in units_to_allocate:
@@ -984,6 +1130,10 @@ class BookingInquiryService:
                         logger.error(f"Error refreshing calendar for stay booking on {prop.name}: {cal_ex}")
 
                     logger.info(f"Auto-provisioned StayBooking with {len(units_to_allocate)} room units for inquiry {db_inquiry.reference} on property {prop.name}")
+                except HTTPException:
+                    if commit:
+                        self.db.rollback()
+                    raise
                 except Exception as ex:
                     if commit:
                         self.db.rollback()
@@ -1061,12 +1211,17 @@ class BookingInquiryService:
                             ListingVariant.listing_id == listing.id
                         ).first()
                     if not variant:
+                        raw_bu = str(item.get("booking_unit") or item.get("bookingUnit") or "").lower()
+                        try:
+                            fallback_unit = BookingUnit(raw_bu) if raw_bu else BookingUnit.PER_PERSON
+                        except ValueError:
+                            fallback_unit = BookingUnit.PER_PERSON
                         variant = ListingVariant(
                             listing_id=listing.id,
                             name="Standard Package",
+                            booking_unit=fallback_unit,
                             capacity_min=1,
                             capacity_max=20,
-                            pricing={"amount": float(item.get("price") or 0), "currency": "LKR", "priority": 0},
                             is_default=True,
                         )
                         self.db.add(variant)
@@ -1074,7 +1229,8 @@ class BookingInquiryService:
 
                     qty = int(item.get("travel_count") or item.get("travelCount") or db_inquiry.number_of_travelers or 1)
                     unit_price = float(item.get("price") or 0)
-                    booking_unit_val = str(getattr(variant.booking_unit, "value", variant.booking_unit) or "").lower()
+                    item_unit = str(item.get("booking_unit") or item.get("bookingUnit") or "").lower()
+                    booking_unit_val = item_unit or str(getattr(variant.booking_unit, "value", variant.booking_unit) or "").lower()
                     is_flat_unit = booking_unit_val in ("per_vehicle", "per_group", "per_package")
                     total_price = unit_price if is_flat_unit else unit_price * qty
 
@@ -1149,7 +1305,11 @@ class BookingInquiryService:
                             total_capacity=cap,
                             reserved_capacity=units_needed,
                             available_capacity=max(0, cap - units_needed),
-                            available_status="OPEN" if (cap - units_needed) > 0 else "SOLD_OUT",
+                            available_status=(
+                                AvailabilityStatus.OPEN.value
+                                if (cap - units_needed) > 0
+                                else AvailabilityStatus.SOLD_OUT.value
+                            ),
                         )
                         self.db.add(avail_cal)
                     else:
@@ -1163,7 +1323,7 @@ class BookingInquiryService:
                         avail_cal.reserved_capacity = (avail_cal.reserved_capacity or 0) + units_needed
                         avail_cal.available_capacity = max(0, (avail_cal.total_capacity or cap) - avail_cal.reserved_capacity)
                         if avail_cal.available_capacity == 0:
-                            avail_cal.available_status = "SOLD_OUT"
+                            avail_cal.available_status = AvailabilityStatus.SOLD_OUT.value
                     self.db.flush()
                     if commit:
                         self.db.commit()
@@ -1179,7 +1339,7 @@ class BookingInquiryService:
         """Release allocated stay bookings and update calendar when inquiry is cancelled/rejected."""
         from app.models.stay import StayBooking, StayBookingRoom
         from app.models.booking import Booking
-        from app.models.enum import StayBookingStatus, BookingStatus
+        from app.models.enum import AvailabilityStatus, StayBookingStatus, BookingStatus
         from app.services.stay_inventory_service import StayInventoryService
         from datetime import timedelta
 
@@ -1189,14 +1349,13 @@ class BookingInquiryService:
                 StayBooking.status != StayBookingStatus.CANCELLED
             ).all()
 
+            stay_parent_booking_ids = set()
             for sb in stay_bookings:
                 sb.status = StayBookingStatus.CANCELLED
                 rooms = self.db.query(StayBookingRoom).filter(StayBookingRoom.stay_booking_id == sb.id).all()
                 room_type_ids = {r.room_type_id for r in rooms}
                 if sb.booking_id:
-                    parent_b = self.db.query(Booking).filter(Booking.id == sb.booking_id).first()
-                    if parent_b:
-                        parent_b.status = BookingStatus.CANCELLED
+                    stay_parent_booking_ids.add(sb.booking_id)
                 self.db.flush()
                 if room_type_ids:
                     try:
@@ -1205,7 +1364,8 @@ class BookingInquiryService:
                             inv_svc.refresh_calendar(sb.property_id, room_type_ids, sb.check_in_date, sb.check_out_date - timedelta(days=1))
                     except Exception as cal_err:
                         logger.error(f"Error refreshing calendar on release: {cal_err}")
-            # Also release non-stay (Safari / Experience / Tour) AvailabilityCalendar capacity
+
+            # Release non-stay (Safari / Experience / Tour) AvailabilityCalendar capacity BEFORE cancelling parent_booking
             if db_inquiry.booking_id:
                 from app.models.bookingItem import BookingItem
                 from app.models.availabilityCalendar import AvailabilityCalendar
@@ -1214,7 +1374,6 @@ class BookingInquiryService:
 
                 parent_booking = self.db.query(Booking).filter(Booking.id == db_inquiry.booking_id).first()
                 if parent_booking and parent_booking.status != BookingStatus.CANCELLED:
-                    parent_booking.status = BookingStatus.CANCELLED
                     b_items = self.db.query(BookingItem).filter(BookingItem.booking_id == parent_booking.id).all()
                     for b_item in b_items:
                         if not b_item.variant_id or not b_item.travel_date:
@@ -1238,7 +1397,14 @@ class BookingInquiryService:
                                 (avail_cal.available_capacity or 0) + units_to_restore,
                             )
                             if avail_cal.available_capacity > 0:
-                                avail_cal.available_status = "OPEN"
+                                avail_cal.available_status = AvailabilityStatus.OPEN.value
+                    parent_booking.status = BookingStatus.CANCELLED
+
+            # Ensure any parent bookings referenced by stay_bookings are also marked cancelled
+            for p_id in stay_parent_booking_ids:
+                parent_b = self.db.query(Booking).filter(Booking.id == p_id).first()
+                if parent_b and parent_b.status != BookingStatus.CANCELLED:
+                    parent_b.status = BookingStatus.CANCELLED
 
             self.db.commit()
         except Exception as ex:

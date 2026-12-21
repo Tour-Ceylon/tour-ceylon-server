@@ -113,6 +113,18 @@ def apply_vendor(
     db: Session = Depends(get_db)
 ):
     """Submit a vendor application for the currently logged-in user (Stay, Safari, Experience, Transfer only)."""
+    role_str = str(current_user.role.value if hasattr(current_user.role, "value") else current_user.role).upper()
+    if role_str == UserRole.ADMIN.value:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Admin accounts cannot submit a vendor application.",
+        )
+    if role_str == UserRole.VENDOR.value and current_user.vendor_status == "approved":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Your vendor account is already approved. Use category expansion requests to add categories.",
+        )
+
     allowed_vendor_cats = {"stay": "Stay", "safari": "Safari", "experience": "Experience", "transfer": "Transfer"}
     clean_categories = []
     for raw_cat in (vendor_data.categories or []):
@@ -128,11 +140,18 @@ def apply_vendor(
     current_user.role = UserRole.VENDOR
     current_user.vendor_status = "pending"
     current_user.company_name = vendor_data.business_name
+    if vendor_data.vendor_name and vendor_data.vendor_name.strip():
+        current_user.full_name = vendor_data.vendor_name.strip()
+    if vendor_data.country and vendor_data.country.strip():
+        current_user.country = vendor_data.country.strip()
     current_user.approved_categories = clean_categories
-    current_user.business_profile = {
+    merged_profile = dict(current_user.business_profile or {})
+    merged_profile.update({
         "phone": vendor_data.phone,
-        "description": vendor_data.business_description
-    }
+        "description": vendor_data.business_description,
+        "vendor_name": vendor_data.vendor_name,
+    })
+    current_user.business_profile = merged_profile
 
     try:
         db.add(current_user)
@@ -142,7 +161,7 @@ def apply_vendor(
         if current_user.clerk_user_id:
             sync_user_metadata_to_clerk(
                 clerk_user_id=current_user.clerk_user_id,
-                role="vendor",
+                role=UserRole.VENDOR.value,
                 vendor_status="pending",
                 approved_categories=clean_categories,
                 company_name=vendor_data.business_name
@@ -348,18 +367,36 @@ def update_user(
     role_str = str(current_user.role.value if hasattr(current_user.role, "value") else current_user.role).upper()
     is_admin = role_str == UserRole.ADMIN.value
     
-    # Non-admins can only update their own profile and cannot touch role/vendor_status
+    # Non-admins can only update their own profile and cannot touch role/vendor_status/is_active/sensitive profile keys
     if not is_admin:
         if current_user.id != user_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Forbidden: Cannot update another user's profile",
             )
-        if user_data.role is not None or user_data.vendor_status is not None or user_data.approved_categories is not None:
+        if (
+            user_data.role is not None
+            or user_data.vendor_status is not None
+            or user_data.approved_categories is not None
+            or user_data.is_active is not None
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Forbidden: Only administrators can modify roles or approval status",
+                detail="Forbidden: Only administrators can modify roles, active state, or approval status",
             )
+        if isinstance(user_data.business_profile, dict):
+            sensitive_keys = {"documents", "pending_category_requests"}
+            if sensitive_keys.intersection(user_data.business_profile.keys()):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: Cannot modify protected business profile fields",
+                )
+            preserved_profile = dict(existing_user.business_profile or {})
+            merged_bp = dict(user_data.business_profile)
+            for key in sensitive_keys:
+                if key in preserved_profile:
+                    merged_bp[key] = preserved_profile[key]
+            user_data.business_profile = merged_bp
     
     # Check if email is being updated and already exists
     if user_data.email and user_repo.exists_by_email(user_data.email, exclude_user_id=user_id):
@@ -391,7 +428,11 @@ def update_user(
                 company_name=updated_user.company_name
             )
         return updated_user
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
+        db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to update user"

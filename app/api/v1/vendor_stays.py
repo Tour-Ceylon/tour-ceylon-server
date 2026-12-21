@@ -450,7 +450,7 @@ def update_property_booking_status(
     """Confirm / cancel a stay booking. Vendors only reach their own property; admins reach any."""
     from app.models.booking import Booking
     from app.models.bookingInquiry import BookingInquiry
-    from app.models.enum import BookingStatus
+    from app.models.enum import BookingStatus, InquiryStatus
     from app.models.stay import StayBooking
     from app.services.booking_inquiry_service import BookingInquiryService
 
@@ -471,9 +471,7 @@ def update_property_booking_status(
 
     if new_status == StayBookingStatus.CANCELLED:
         if inquiry is not None:
-            inquiry.status = "cancelled"
-            db.commit()
-            BookingInquiryService(db)._release_stay_bookings(inquiry)
+            BookingInquiryService(db).transition_status(inquiry, InquiryStatus.CANCELLED)
         else:
             stay_booking.status = StayBookingStatus.CANCELLED
             parent = db.query(Booking).filter(Booking.id == stay_booking.booking_id).first()

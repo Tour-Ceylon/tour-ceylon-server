@@ -53,10 +53,18 @@ LISTING_TYPE_MAP = {
 }
 
 
-def _ensure_category_matches_listing(service: MediaService, category: str, listing_id: UUID):
+def _ensure_listing_owner(listing, current_user: User) -> None:
+    role_str = str(current_user.role.value if hasattr(current_user.role, "value") else current_user.role).upper()
+    if role_str == UserRole.VENDOR.value and listing.vendor_id != current_user.id:
+        raise AdminAPIError(status_code=status.HTTP_403_FORBIDDEN, message="Not authorized to access this listing")
+
+
+def _ensure_category_matches_listing(service: MediaService, category: str, listing_id: UUID, current_user: User | None = None):
     listing = service.listing_repo.get_by_id(listing_id)
     if listing is None or listing.listing_type != LISTING_TYPE_MAP[category]:
         raise AdminAPIError(status_code=status.HTTP_404_NOT_FOUND, message="Listing not found")
+    if current_user is not None:
+        _ensure_listing_owner(listing, current_user)
     return listing
 
 
@@ -259,11 +267,13 @@ from app.models.listing import Listing
 from app.schemas.safari_schema import SafariBlockCreate, SafariBlockResponse, SafariBlockListResponse
 
 
-def _require_listing(db: Session, listing_id: UUID) -> Listing:
+def _require_listing(db: Session, listing_id: UUID, current_user: User | None = None) -> Listing:
     listing = db.query(Listing).filter(Listing.id == listing_id).first()
     if listing is None:
         from app.api.errors import AdminAPIError
         raise AdminAPIError(status_code=status.HTTP_404_NOT_FOUND, message="Listing not found")
+    if current_user is not None:
+        _ensure_listing_owner(listing, current_user)
     return listing
 
 
@@ -278,7 +288,7 @@ async def get_listing_blocks(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _require_listing(db, listing_id)
+    _require_listing(db, listing_id, current_user)
     query = db.query(ListingBlock).filter(ListingBlock.listing_id == listing_id)
     if start_date:
         query = query.filter(ListingBlock.end_date >= start_date)
@@ -298,7 +308,7 @@ async def create_listing_block(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _require_listing(db, listing_id)
+    _require_listing(db, listing_id, current_user)
 
     if not payload.variantIds:
         block = ListingBlock(
@@ -341,7 +351,7 @@ async def delete_listing_block(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _require_listing(db, listing_id)
+    _require_listing(db, listing_id, current_user)
     block = db.query(ListingBlock).filter(
         ListingBlock.id == block_id,
         ListingBlock.listing_id == listing_id,
@@ -410,13 +420,16 @@ async def update_listing(
     category: AdminListingCategory,
     listing_id: UUID,
     payload: ListingUpdateRequest,
+    db: Session = Depends(get_db),
     service: AdminDashboardService = Depends(get_admin_service),
     current_user: User = Depends(get_current_user),
 ):
     # Verify vendor only updates their own listing
     role_str = str(current_user.role.value if hasattr(current_user.role, "value") else current_user.role).upper()
     if role_str != UserRole.ADMIN.value:
-        listing = service.get_any_listing_by_id(listing_id, current_user)
+        listing = db.get(Listing, listing_id)
+        if listing is None:
+            raise AdminAPIError(status_code=status.HTTP_404_NOT_FOUND, message="Listing not found")
         if listing.vendor_id != current_user.id:
             raise AdminAPIError(status_code=status.HTTP_403_FORBIDDEN, message="Not authorized to edit this listing")
 
@@ -441,19 +454,24 @@ async def update_listing(
 async def update_listing_any(
     listing_id: UUID,
     payload: ListingUpdateRequest,
+    db: Session = Depends(get_db),
     service: AdminDashboardService = Depends(get_admin_service),
     current_user: User = Depends(get_current_user),
 ):
-    listing = service.get_any_listing_by_id(listing_id, current_user)
+    listing = db.get(Listing, listing_id)
+    if listing is None:
+        raise AdminAPIError(status_code=status.HTTP_404_NOT_FOUND, message="Listing not found")
     role_str = str(current_user.role.value if hasattr(current_user.role, "value") else current_user.role).upper()
     if role_str != UserRole.ADMIN.value and listing.vendor_id != current_user.id:
         raise AdminAPIError(status_code=status.HTTP_403_FORBIDDEN, message="Not authorized to edit this listing")
 
-    cat = listing.listing_type.value if hasattr(listing.listing_type, 'value') else str(listing.listing_type)
+    raw_type = listing.listing_type.value if hasattr(listing.listing_type, "value") else str(listing.listing_type)
+    cat = "stay" if raw_type == ListingType.HOTEL.value else raw_type
     return service.update_listing(
         cat,
         listing_id,
         payload.model_dump(by_alias=False, exclude_unset=True),
+        current_user=current_user,
     )
 
 
@@ -481,8 +499,9 @@ def upload_listing_media(
     is_primary: bool = Form(False),
     sort_orders: list[int] | int | None = Form(None),
     service: MediaService = Depends(get_media_service),
+    current_user: User = Depends(get_current_user),
 ):
-    _ensure_category_matches_listing(service, category, listing_id)
+    _ensure_category_matches_listing(service, category, listing_id, current_user)
     norm_alt_texts = [alt_texts] if isinstance(alt_texts, str) else alt_texts
     norm_sort_orders = [sort_orders] if isinstance(sort_orders, int) else sort_orders
     return service.upload_listing_media(listing_id, files, norm_alt_texts, is_primary, norm_sort_orders)
@@ -496,8 +515,9 @@ async def get_listing_media(
     category: AdminListingCategory,
     listing_id: UUID,
     service: MediaService = Depends(get_media_service),
+    current_user: User = Depends(get_current_user),
 ):
-    _ensure_category_matches_listing(service, category, listing_id)
+    _ensure_category_matches_listing(service, category, listing_id, current_user)
     return service.list_owner_media(MediaOwnerType.LISTING, listing_id)
 
 
@@ -511,8 +531,9 @@ async def set_listing_primary_media(
     media_id: UUID,
     payload: MediaPrimaryUpdateRequest,
     service: MediaService = Depends(get_media_service),
+    current_user: User = Depends(get_current_user),
 ):
-    _ensure_category_matches_listing(service, category, listing_id)
+    _ensure_category_matches_listing(service, category, listing_id, current_user)
     if not payload.is_primary:
         raise AdminAPIError(status_code=status.HTTP_400_BAD_REQUEST, message="is_primary must be true")
     return service.set_primary(MediaOwnerType.LISTING, listing_id, media_id)
@@ -528,8 +549,9 @@ async def update_listing_media_alt_text(
     media_id: UUID,
     payload: MediaAltTextUpdateRequest,
     service: MediaService = Depends(get_media_service),
+    current_user: User = Depends(get_current_user),
 ):
-    _ensure_category_matches_listing(service, category, listing_id)
+    _ensure_category_matches_listing(service, category, listing_id, current_user)
     return service.update_alt_text(MediaOwnerType.LISTING, listing_id, media_id, payload.alt_text)
 
 
@@ -542,8 +564,9 @@ async def reorder_listing_media(
     listing_id: UUID,
     payload: MediaReorderRequest,
     service: MediaService = Depends(get_media_service),
+    current_user: User = Depends(get_current_user),
 ):
-    _ensure_category_matches_listing(service, category, listing_id)
+    _ensure_category_matches_listing(service, category, listing_id, current_user)
     return service.reorder(MediaOwnerType.LISTING, listing_id, payload.items)
 
 
@@ -556,7 +579,8 @@ def delete_listing_media(
     listing_id: UUID,
     media_id: UUID,
     service: MediaService = Depends(get_media_service),
+    current_user: User = Depends(get_current_user),
 ):
-    _ensure_category_matches_listing(service, category, listing_id)
+    _ensure_category_matches_listing(service, category, listing_id, current_user)
     return service.delete_media(MediaOwnerType.LISTING, listing_id, media_id)
 
