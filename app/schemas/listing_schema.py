@@ -111,6 +111,8 @@ class HotelDetailUpdate(BaseModel):
 
 class HotelDetailResponse(HotelDetailBase):
     id: UUID
+    # The DB column is nullable and some stays have no rating yet; don't 500 the search.
+    star_rating: int | None = None
 
     model_config = ConfigDict(from_attributes=True)
 

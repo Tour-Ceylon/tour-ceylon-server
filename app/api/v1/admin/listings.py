@@ -491,7 +491,7 @@ async def delete_listing(
     response_model=MediaUploadResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def upload_listing_media(
+def upload_listing_media(
     category: AdminListingCategory,
     listing_id: UUID,
     files: list[UploadFile] = File(...),
@@ -574,7 +574,7 @@ async def reorder_listing_media(
     "/{category}/{listing_id}/media/{media_id}",
     response_model=MediaAssetListResponse,
 )
-async def delete_listing_media(
+def delete_listing_media(
     category: AdminListingCategory,
     listing_id: UUID,
     media_id: UUID,

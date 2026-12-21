@@ -1,10 +1,13 @@
 
 from app.schemas.driver_schema import DriverSignupRequest, DriverResponse
 from app.services.driver_service import DriverService
+from app.integrations import storage
+from app.integrations.storage import StorageError
 import json
 import os
 import logging
 import re as _re
+import uuid
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, status, Depends
 from pydantic import BaseModel, EmailStr
@@ -290,6 +293,12 @@ def auth_health(db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 _ALLOWED_DOC_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
 _MAX_DOC_BYTES = 10 * 1024 * 1024  # 10 MB
+_DOC_EXTENSIONS = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "application/pdf": "pdf",
+}
 
 
 def _validate_doc_file(upload: UploadFile, field_name: str) -> bytes:
@@ -314,9 +323,41 @@ def _validate_doc_file(upload: UploadFile, field_name: str) -> bytes:
     return file_bytes
 
 
-def _email_to_folder_slug(email: str) -> str:
-    """Convert an email address to a safe Cloudinary folder component."""
-    return _re.sub(r"[^a-zA-Z0-9_-]", "_", email.split("@")[0])[:40]
+def _new_owner_segment() -> str:
+    """Random per-request owner segment; reveals nothing about the applicant."""
+    return uuid.uuid4().hex[:16]
+
+
+def _committed_driver_uses_docs(db: Session, urls: List[str]) -> bool:
+    """True if a committed driver row references any of the uploaded URLs.
+
+    Conservative: if the check itself fails we report True so that objects a
+    committed row might reference are never deleted.
+    """
+    if not urls:
+        return False
+    try:
+        db.rollback()
+        from sqlalchemy import or_
+        from app.models.driver import Driver
+
+        row = (
+            db.query(Driver.id)
+            .filter(
+                or_(
+                    Driver.license_photo_url.in_(urls),
+                    Driver.nic_photo_url.in_(urls),
+                    Driver.vehicle_registration_doc_url.in_(urls),
+                    Driver.insurance_doc_url.in_(urls),
+                    Driver.police_clearance_doc_url.in_(urls),
+                )
+            )
+            .first()
+        )
+        return row is not None
+    except Exception:
+        logger.warning("Could not verify driver row before document cleanup; skipping cleanup", exc_info=True)
+        return True
 
 
 @router.post("/driver/signup", response_model=DriverResponse, status_code=status.HTTP_201_CREATED)
@@ -353,16 +394,12 @@ def driver_signup(
     """Phase 1 Driver Signup.
 
     Accepts **multipart/form-data**.  Each document field can be either:
-    - An ``UploadFile`` (the actual file bytes — will be uploaded to Cloudinary),
+    - An ``UploadFile`` (the actual file bytes — will be uploaded to R2 storage),
     - Or a plain URL string via the ``*_url`` fallback fields (for test clients
       and API consumers that pre-host the document themselves).
 
     File uploads take precedence over URL fields when both are provided.
     """
-    from app.integrations.cloudinary import upload_document, delete_document, CloudinaryIntegrationError
-    from app.config.settings import settings
-    import uuid as _uuid
-
     # Parse luggage capacities JSON
     try:
         raw_capacities = json.loads(luggage_capacities)
@@ -372,33 +409,37 @@ def driver_signup(
             detail="luggage_capacities must be a valid JSON array.",
         )
 
-    # ── Upload any provided files to Cloudinary ──────────────────────────────
-    base_folder = (settings.CLOUDINARY_FOLDER or "tour-ceylon").strip("/")
-    email_slug = _email_to_folder_slug(email)
-    doc_folder = f"{base_folder}/drivers/{email_slug}"
+    # ── Upload any provided files to R2 storage ──────────────────────────────
+    owner_segment = _new_owner_segment()
 
-    uploaded_public_ids: List[str] = []
+    uploaded_keys: List[str] = []
+    uploaded_urls: List[str] = []
+
+    def _cleanup_uploaded() -> None:
+        """Best-effort removal of every object uploaded during this request."""
+        for key in uploaded_keys:
+            try:
+                storage.delete(key)
+            except Exception:
+                logger.warning("Failed to clean up driver document %s", key, exc_info=True)
 
     def _upload_one(upload: Optional[UploadFile], field_name: str, current_url: Optional[str]) -> Optional[str]:
         """Upload a file if provided, otherwise return the existing URL."""
         if upload is None or not getattr(upload, "filename", None):
             return current_url
         file_bytes = _validate_doc_file(upload, field_name)
+        ct = (upload.content_type or "").split(";")[0].strip().lower()
         try:
-            result = upload_document(file_bytes, folder=doc_folder)
-            uploaded_public_ids.append(result["public_id"])
-            return result["secure_url"]
-        except CloudinaryIntegrationError as exc:
-            # Clean up any already-uploaded assets before re-raising
-            for pid in uploaded_public_ids:
-                try:
-                    delete_document(pid)
-                except CloudinaryIntegrationError:
-                    pass
+            key = storage.build_key("driver-docs", owner_segment, _DOC_EXTENSIONS.get(ct, "bin"))
+            stored = storage.put(file_bytes, key, ct or "application/octet-stream")
+        except StorageError as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to upload {field_name} to Cloudinary: {exc}",
+                detail=f"Failed to upload {field_name} to storage: {exc}",
             ) from exc
+        uploaded_keys.append(stored.key)
+        uploaded_urls.append(stored.url)
+        return stored.url
 
     try:
         final_license_photo_url = _upload_one(license_photo, "license_photo", license_photo_url)
@@ -406,46 +447,49 @@ def driver_signup(
         final_vehicle_reg_url = _upload_one(vehicle_registration_doc, "vehicle_registration_doc", vehicle_registration_doc_url)
         final_insurance_url = _upload_one(insurance_doc, "insurance_doc", insurance_doc_url)
         final_police_url = _upload_one(police_clearance_doc, "police_clearance_doc", police_clearance_doc_url)
-    except HTTPException:
-        raise
 
-    # ── Build DriverSignupRequest and call service ────────────────────────────
-    try:
-        from uuid import UUID as _UUID
-        preset_uuid = _UUID(vehicle_model_preset_id) if vehicle_model_preset_id else None
-    except ValueError:
-        preset_uuid = None
+        # ── Build DriverSignupRequest and call service ────────────────────────────
+        try:
+            from uuid import UUID as _UUID
+            preset_uuid = _UUID(vehicle_model_preset_id) if vehicle_model_preset_id else None
+        except ValueError:
+            preset_uuid = None
 
-    from app.schemas.driver_schema import DriverLuggageCapacityItem
-    try:
-        capacities = [DriverLuggageCapacityItem(**item) for item in raw_capacities]
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Invalid luggage_capacities: {exc}",
+        from app.schemas.driver_schema import DriverLuggageCapacityItem
+        try:
+            capacities = [DriverLuggageCapacityItem(**item) for item in raw_capacities]
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid luggage_capacities: {exc}",
+            )
+
+        payload = DriverSignupRequest(
+            full_name=full_name,
+            nic_number=nic_number,
+            email=email,
+            phone=phone,
+            password=password,
+            clerk_user_id=clerk_user_id,
+            country=country or "Sri Lanka",
+            vehicle_model_preset_id=preset_uuid,
+            vehicle_make=vehicle_make,
+            vehicle_model=vehicle_model,
+            vehicle_plate_number=vehicle_plate_number,
+            seats=seats,
+            luggage_capacities=capacities,
+            license_number=license_number,
+            license_photo_url=final_license_photo_url,
+            nic_photo_url=final_nic_photo_url,
+            vehicle_registration_doc_url=final_vehicle_reg_url,
+            insurance_doc_url=final_insurance_url,
+            police_clearance_doc_url=final_police_url,
         )
 
-    payload = DriverSignupRequest(
-        full_name=full_name,
-        nic_number=nic_number,
-        email=email,
-        phone=phone,
-        password=password,
-        clerk_user_id=clerk_user_id,
-        country=country or "Sri Lanka",
-        vehicle_model_preset_id=preset_uuid,
-        vehicle_make=vehicle_make,
-        vehicle_model=vehicle_model,
-        vehicle_plate_number=vehicle_plate_number,
-        seats=seats,
-        luggage_capacities=capacities,
-        license_number=license_number,
-        license_photo_url=final_license_photo_url,
-        nic_photo_url=final_nic_photo_url,
-        vehicle_registration_doc_url=final_vehicle_reg_url,
-        insurance_doc_url=final_insurance_url,
-        police_clearance_doc_url=final_police_url,
-    )
-
-    service = DriverService(db)
-    return service.signup_driver(payload)
+        service = DriverService(db)
+        return service.signup_driver(payload)
+    except Exception:
+        # Never delete objects that a committed driver row may reference.
+        if uploaded_keys and not _committed_driver_uses_docs(db, uploaded_urls):
+            _cleanup_uploaded()
+        raise

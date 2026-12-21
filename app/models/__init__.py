@@ -16,6 +16,7 @@ from app.models.listing import Listing
 from app.models.listingMedia import ListingMedia
 from app.models.listingVariant import ListingVariant
 from app.models.media import MediaAsset
+from app.models.storage_url_rewrite_log import StorageUrlRewriteLog
 from app.models.notification import ClientNotification, NotificationType
 from app.models.paymentTransactionHistory import PaymentTransaction
 from app.models.pricingRule import PricingRule
@@ -70,6 +71,7 @@ __all__ = [
     "ListingMedia",
     "ListingVariant",
     "MediaAsset",
+    "StorageUrlRewriteLog",
     "PaymentTransaction",
     "PricingRule",
     "Review",

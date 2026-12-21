@@ -159,7 +159,7 @@ local_settings.py
 frontend_endpoint.md
 
 
-app/tests/*
+
 
 
 FRONTEND_AGENT_PROMPT.md
@@ -172,7 +172,7 @@ LISTING_API_DOCUMENTATION.md
 LISTING_CATEGORY_REFERENCE.md
 alembic/
 
-tests/
+
 
 testing
 .vercel
