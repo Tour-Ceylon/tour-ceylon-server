@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import logging
 import time
@@ -44,6 +44,17 @@ from app.schemas.stay_schema import (
     StayRoomUnitResponse,
     StayRoomUnitUpdate,
 )
+from app.services.stay_pricing import (
+    compute_effective_stay_room_price,
+    parse_non_refundable_discount_percent,
+)
+
+
+SRI_LANKA_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def _today_colombo() -> date:
+    return datetime.now(SRI_LANKA_TZ).date()
 
 
 ACTIVE_PARENT_BOOKING_STATUSES = {
@@ -110,6 +121,33 @@ class StayInventoryService:
 
         return StayRepository(self.db)._normalize_media_payload(images or [], vendor_id=property_record.vendor_id)
 
+    def _sync_after_inventory_change(
+        self,
+        property_id: UUID,
+        *,
+        refresh_room_type_ids: set[UUID] | None = None,
+    ) -> None:
+        from app.core.cache import invalidate_listings_cache
+        from app.repositories.stay_repo import StayRepository
+
+        self.db.flush()
+        cached_prop = self.db.get(StayProperty, property_id)
+        if cached_prop is not None:
+            self.db.expire(cached_prop)
+        fresh_prop = self.get_property(property_id)
+        if fresh_prop is not None:
+            StayRepository(self.db)._ensure_listing_projection(fresh_prop)
+            if refresh_room_type_ids:
+                today = _today_colombo()
+                self.refresh_calendar(
+                    fresh_prop.id,
+                    set(refresh_room_type_ids),
+                    today,
+                    today + timedelta(days=90),
+                )
+        self.db.commit()
+        invalidate_listings_cache()
+
     def create_room_type(self, property_id: UUID, payload: StayRoomTypeCreate) -> StayRoomType:
         property_record = self._require_property(property_id)
         metadata = dict(payload.metadata or {})
@@ -133,7 +171,7 @@ class StayInventoryService:
             metadata_json=metadata,
         )
         self.db.add(room_type)
-        self.db.commit()
+        self._sync_after_inventory_change(property_record.id)
         self.db.refresh(room_type)
         return room_type
 
@@ -141,6 +179,7 @@ class StayInventoryService:
         from sqlalchemy.orm.attributes import flag_modified
 
         room_type = self._require_room_type(property_id, room_type_id)
+        real_property_id = room_type.property_id
         updates = payload.model_dump(by_alias=False, exclude_unset=True)
         metadata_dirty = False
         merged_metadata = dict(room_type.metadata_json or {})
@@ -170,7 +209,7 @@ class StayInventoryService:
             flag_modified(room_type, "metadata_json")
 
         self.db.add(room_type)
-        self.db.commit()
+        self._sync_after_inventory_change(real_property_id)
         self.db.refresh(room_type)
         return room_type
 
@@ -178,8 +217,9 @@ class StayInventoryService:
         room_type = self._require_room_type(property_id, room_type_id)
         if room_type.booking_rooms:
             raise ValueError("Cannot delete a room type that has booking history")
+        real_property_id = room_type.property_id
         self.db.delete(room_type)
-        self.db.commit()
+        self._sync_after_inventory_change(real_property_id)
 
     def create_room_unit(self, property_id: UUID, payload: StayRoomUnitCreate) -> StayRoomUnit:
         property_record = self._require_property(property_id)
@@ -194,20 +234,28 @@ class StayInventoryService:
             metadata_json=payload.metadata,
         )
         self.db.add(room_unit)
-        self.db.commit()
+        self._sync_after_inventory_change(
+            property_record.id,
+            refresh_room_type_ids={payload.room_type_id},
+        )
         self.db.refresh(room_unit)
         return room_unit
 
     def update_room_unit(self, property_id: UUID, room_unit_id: UUID, payload: StayRoomUnitUpdate) -> StayRoomUnit:
         room_unit = self._require_room_unit(property_id, room_unit_id)
+        real_property_id = room_unit.property_id
+        old_room_type_id = room_unit.room_type_id
         if payload.room_type_id is not None:
-            self._require_room_type(property_id, payload.room_type_id)
+            self._require_room_type(real_property_id, payload.room_type_id)
         for field, value in payload.model_dump(by_alias=False, exclude_unset=True).items():
             if field == "metadata":
                 field = "metadata_json"
             setattr(room_unit, field, value)
         self.db.add(room_unit)
-        self.db.commit()
+        self._sync_after_inventory_change(
+            real_property_id,
+            refresh_room_type_ids={old_room_type_id, room_unit.room_type_id},
+        )
         self.db.refresh(room_unit)
         return room_unit
 
@@ -215,8 +263,13 @@ class StayInventoryService:
         room_unit = self._require_room_unit(property_id, room_unit_id)
         if room_unit.booking_rooms:
             raise ValueError("Cannot delete a room unit that has booking history")
+        real_property_id = room_unit.property_id
+        room_type_id = room_unit.room_type_id
         self.db.delete(room_unit)
-        self.db.commit()
+        self._sync_after_inventory_change(
+            real_property_id,
+            refresh_room_type_ids={room_type_id},
+        )
 
     def create_room_block(self, property_id: UUID, actor: User, payload: StayRoomBlockCreate) -> StayRoomBlock:
         started_at = time.perf_counter()
@@ -377,13 +430,30 @@ class StayInventoryService:
             for (rt_id, stay_d), entry in sorted(avail_map.items(), key=lambda x: x[0][1]):
                 grouped_entries[rt_id].append(entry)
 
+        nr_pct = parse_non_refundable_discount_percent(property_record.policies)
         results: list[StayAvailabilityRoomTypeResponse] = []
         for room_type in room_types:
             max_guests = self._safe_int(room_type.max_guests)
             if max_guests is not None and payload.guests > max_guests:
                 continue
 
-            nightly_rate = Decimal(room_type.base_price or 0)
+            effective_rate, _, _ = compute_effective_stay_room_price(
+                room_type.base_price,
+                discounts=room_type.discounts,
+                rate_plan="standard",
+                policies=property_record.policies,
+            )
+            nr_available = nr_pct > Decimal("0") and effective_rate > Decimal("0")
+            nr_rate: Decimal | None = None
+            if nr_available:
+                nr_rate, _, _ = compute_effective_stay_room_price(
+                    room_type.base_price,
+                    discounts=room_type.discounts,
+                    rate_plan="non_refundable",
+                    policies=property_record.policies,
+                )
+
+            nightly_rate = effective_rate
             room_entries = grouped_entries.get(room_type.id, [])
             total_listed_units = len(room_type.room_units) if room_type.room_units else 0
             available_count = min([entry.available_units for entry in room_entries], default=total_listed_units) if room_entries else total_listed_units
@@ -409,6 +479,11 @@ class StayInventoryService:
                     totalPrice=total_price,
                     cancellationInfo=(property_record.policies or {}).get("ratePlans"),
                     maxGuests=max_guests,
+                    effectiveNightlyRate=effective_rate,
+                    discounts=list(room_type.discounts or []),
+                    nonRefundableAvailable=nr_available,
+                    nonRefundableDiscountPercent=nr_pct if nr_available else None,
+                    nonRefundableNightlyRate=nr_rate,
                 )
             )
 
@@ -419,56 +494,127 @@ class StayInventoryService:
             roomTypes=results,
         )
 
-    def get_available_stay_property_ids(self, start_date: date, end_date: date) -> set[UUID]:
+    @staticmethod
+    def _can_allocate_rooms_and_guests(
+        room_capacities_and_counts: list[tuple[int | None, int]],
+        requested_rooms: int,
+        total_guests: int | None,
+    ) -> bool:
+        total_units = sum(count for _, count in room_capacities_and_counts if count > 0)
+        if total_units < requested_rooms:
+            return False
+        if not total_guests or total_guests <= 0:
+            return True
+
+        # Treat None max_guests as unbounded capacity (sufficient for any guest count).
+        slots: list[int] = []
+        for cap, count in room_capacities_and_counts:
+            if count <= 0:
+                continue
+            slot_cap = total_guests if cap is None else cap
+            slots.extend([slot_cap] * min(count, requested_rooms))
+
+        slots.sort(reverse=True)
+        return sum(slots[:requested_rooms]) >= total_guests
+
+    def get_available_stay_property_ids(
+        self,
+        start_date: date,
+        end_date: date,
+        rooms: int = 1,
+        total_guests: int | None = None,
+    ) -> set[UUID]:
         """
         Returns a set of StayProperty.id and StayProperty.listing_id that have at least
-        1 unbooked & non-blocked room unit for every night in [start_date, end_date).
+        `rooms` room units contiguously available (per room type across every night) in
+        [start_date, end_date), and total capacity across `rooms` >= `total_guests` when specified.
+        Properties with 0 room types are never returned as available.
         """
-        properties = self.db.query(StayProperty).options(
-            joinedload(StayProperty.room_types)
-        ).all()
-
-        available_listing_ids = set()
         nights = (end_date - start_date).days
         if nights <= 0:
             return set()
 
+        requested_rooms = max(1, int(rooms or 1))
         stay_end_inclusive = end_date - timedelta(days=1)
+        expected_nights = self._night_dates(start_date, end_date)
 
+        properties = self.db.query(StayProperty).options(
+            joinedload(StayProperty.room_types)
+        ).all()
+
+        available_listing_ids: set[UUID] = set()
         for prop in properties:
-            room_type_ids = {rt.id for rt in (prop.room_types or [])}
-            if not room_type_ids:
-                if prop.listing_id:
-                    available_listing_ids.add(prop.listing_id)
-                available_listing_ids.add(prop.id)
+            room_types = list(prop.room_types or [])
+            if not room_types:
                 continue
 
+            room_type_ids = {rt.id for rt in room_types}
             avail_map = self._compute_nightly_availability(prop.id, room_type_ids, start_date, stay_end_inclusive)
 
-            entries_by_date: dict[date, int] = defaultdict(int)
-            for (rt_id, stay_d), entry in avail_map.items():
-                entries_by_date[stay_d] += entry.available_units
+            room_capacities_and_counts: list[tuple[int | None, int]] = []
+            for rt in room_types:
+                min_avail = min(
+                    (
+                        avail_map[(rt.id, night)].available_units
+                        if (rt.id, night) in avail_map
+                        else 0
+                    )
+                    for night in expected_nights
+                )
+                if min_avail > 0:
+                    room_capacities_and_counts.append((self._safe_int(rt.max_guests), min_avail))
 
-            has_capacity_all_nights = True
-            current = start_date
-            while current < end_date:
-                if entries_by_date.get(current, 0) <= 0:
-                    has_capacity_all_nights = False
-                    break
-                current += timedelta(days=1)
-
-            if has_capacity_all_nights:
+            if self._can_allocate_rooms_and_guests(room_capacities_and_counts, requested_rooms, total_guests):
                 if prop.listing_id:
                     available_listing_ids.add(prop.listing_id)
                 available_listing_ids.add(prop.id)
 
         return available_listing_ids
 
+    def get_capacity_matching_stay_property_ids(
+        self,
+        rooms: int = 1,
+        total_guests: int | None = None,
+    ) -> set[UUID]:
+        """
+        Returns StayProperty.id and StayProperty.listing_id that have at least `rooms`
+        active room units and total capacity across `rooms` >= `total_guests` (for date-less browse searches).
+        """
+        requested_rooms = max(1, int(rooms or 1))
+        properties = self.db.query(StayProperty).options(
+            joinedload(StayProperty.room_types).joinedload(StayRoomType.room_units)
+        ).all()
+
+        matching_ids: set[UUID] = set()
+        for prop in properties:
+            room_types = list(prop.room_types or [])
+            if not room_types:
+                continue
+
+            room_capacities_and_counts: list[tuple[int | None, int]] = []
+            for rt in room_types:
+                active_units = sum(
+                    1
+                    for u in (rt.room_units or [])
+                    if (u.status or "").lower() not in INACTIVE_UNIT_STATUSES
+                )
+                if active_units > 0:
+                    room_capacities_and_counts.append((self._safe_int(rt.max_guests), active_units))
+
+            if self._can_allocate_rooms_and_guests(room_capacities_and_counts, requested_rooms, total_guests):
+                if prop.listing_id:
+                    matching_ids.add(prop.listing_id)
+                matching_ids.add(prop.id)
+
+        return matching_ids
+
     def create_booking(
         self, payload: StayBookingCreate, *, user_id: UUID | None = None, confirm: bool = False
     ) -> StayBooking:
         property_record = self._require_property(payload.property_id)
         real_property_id = property_record.id
+        if payload.check_in_date < _today_colombo():
+            raise ValueError(f"Check-in date ({payload.check_in_date.isoformat()}) cannot be in the past")
         if payload.check_out_date <= payload.check_in_date:
             raise ValueError("check-out date must be after check-in date")
 
@@ -537,7 +683,12 @@ class StayInventoryService:
             if max_guests is not None and item.guests > max_guests:
                 raise ValueError(f"Requested guests exceed max guests for room type {room_type.name}")
 
-            nightly_rate = Decimal(room_type.base_price or 0)
+            nightly_rate, _, _ = compute_effective_stay_room_price(
+                room_type.base_price,
+                discounts=room_type.discounts,
+                rate_plan="standard",
+                policies=property_record.policies,
+            )
             selected_units = self._allocate_room_units(
                 property_id=real_property_id,
                 room_type_id=item.room_type_id,
@@ -576,6 +727,7 @@ class StayInventoryService:
                 )
 
         booking.total_amount = total_amount
+        self.db.flush()
         self.refresh_calendar(real_property_id, requested_room_type_ids, payload.check_in_date, payload.check_out_date - timedelta(days=1))
         self.db.commit()
         return self.get_booking(stay_booking.id)

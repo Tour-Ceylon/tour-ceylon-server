@@ -397,7 +397,8 @@ class TransportService:
                         self.db,
                         TargetType.TRANSPORT_BOOKING.value,
                         db_booking.id,
-                        reason=VoidReason.CANCELLED,
+                        reason=VoidReason.REJECTED,
+                        full_refund=True,
                     )
                     if release_notice is not None:
                         payment_notifications.send_release_notice(release_notice)

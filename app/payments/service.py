@@ -257,7 +257,7 @@ class BookingInquiryTarget:
         return earliest
 
     def amount_and_currency(self, inquiry: BookingInquiry, db: Session):
-        priced = pricing.price_cart(db, inquiry.cart_items)
+        priced = pricing.price_cart_for_charge(db, inquiry.cart_items)
         return priced.amount, priced.currency
 
     def description(self, inquiry: BookingInquiry) -> str:
@@ -316,8 +316,12 @@ class VendorSettlementTarget:
     def authorize(self, settlement, user: Optional[User], reference: Optional[str], email: Optional[str]) -> bool:
         if user is not None and settlement.vendor_id == user.id:
             return True
-        if reference and settlement.reference.upper() == reference.strip().upper():
-            return True
+        vendor_email = self.customer_email(settlement)
+        if reference and email and vendor_email:
+            return (
+                settlement.reference.upper() == reference.strip().upper()
+                and email.strip().lower() == vendor_email.strip().lower()
+            )
         return False
 
     def not_payable_reason(self, settlement, db: Session) -> Optional[str]:
@@ -358,7 +362,7 @@ class VendorSettlementTarget:
         return CheckoutCustomer(
             first_name=parts[0] or "Vendor",
             last_name=parts[1] if len(parts) > 1 else "Partner",
-            email=self.customer_email(settlement),
+            email=self.customer_email(settlement) or "partner@tourceylon.com",
             phone=phone or "0770000000",
             address="Sri Lanka",
             city="Colombo",
@@ -382,7 +386,7 @@ class VendorSettlementTarget:
             email = (getattr(user, "email", None) or "").strip()
             if email:
                 return email
-        return "partner@tourceylon.com"
+        return ""
 
     def apply_status(self, db: Session, settlement, status: PaymentStatus) -> None:
         from app.services import vendor_finance_service
@@ -502,7 +506,7 @@ def get_link_summary(db: Session, token: str) -> dict:
     if reason:
         return {**summary, "state": "not_approved", "message": reason}
     try:
-        priced = pricing.price_cart(db, inquiry.cart_items)
+        priced = pricing.price_cart_for_charge(db, inquiry.cart_items)
     except PaymentError as exc:
         return {**summary, "state": "unavailable", "message": exc.detail}
     return {
@@ -582,12 +586,14 @@ def _start_payment(
     if expected_amount is not None and abs(_two_dp(expected_amount) - amount) > pricing.TOLERANCE:
         raise PaymentError(409, "The price has changed. Please review your booking and try again.")
 
-    # When card holds + Merchant Capture API are enabled, route checkouts through
-    # PayHere /pay/authorize (fast & reliable in both Sandbox and Live):
-    # - Manual-confirmation bookings (Tour Packages / Transport) stay on 48h hold until approved.
-    # - Instant-confirmation bookings (Stays / Safaris / Experiences) & Vendor Commission
-    #   Settlements auto-capture immediately on the AUTHORIZED webhook in ~1-2 seconds.
-    mode = PaymentMode.HOLD if hold_mode_enabled(provider) else PaymentMode.CHARGE
+    # Only use PayHere /pay/authorize card holds when BOTH holds are enabled AND the booking
+    # actually requires manual approval. Instant-confirmation stays/safaris/experiences and
+    # vendor commission settlements go straight to /pay/checkout so they can never stall in `authorized`.
+    try:
+        needs_hold = bool(target.awaiting_confirmation(obj, db))
+    except TypeError:
+        needs_hold = bool(target.awaiting_confirmation(obj))
+    mode = PaymentMode.HOLD if (hold_mode_enabled(provider) and needs_hold) else PaymentMode.CHARGE
 
     order_id = f"TRT-{target.reference(obj)}-{uuid.uuid4().hex[:8]}"[:64]
     try:
@@ -746,7 +752,7 @@ def handle_notification(
         new = PaymentStatus.AUTHORIZED
 
     # Idempotency: a final payment never changes, EXCEPT:
-    # 1. SUCCEEDED -> CHARGEDBACK (dispute after capture)
+    # 1. SUCCEEDED / PARTIALLY_REFUNDED -> CHARGEDBACK (dispute after capture or partial refund)
     # 2. FAILED / CANCELLED -> AUTHORIZED / SUCCEEDED (PayHere lets the customer retry
     #    a different card on the same checkout session / order_id after a declined card!).
     allow_retry_recovery = current in (PaymentStatus.FAILED, PaymentStatus.CANCELLED) and new in (
@@ -754,7 +760,7 @@ def handle_notification(
         PaymentStatus.SUCCEEDED,
     )
     if current in FINAL_STATUSES and not (
-        (current == PaymentStatus.SUCCEEDED and new == PaymentStatus.CHARGEDBACK)
+        (current in (PaymentStatus.SUCCEEDED, PaymentStatus.PARTIALLY_REFUNDED) and new == PaymentStatus.CHARGEDBACK)
         or allow_retry_recovery
     ):
         audit()
@@ -786,6 +792,7 @@ def handle_notification(
         payment.captured_at = _now()
 
     instant_confirmed = False
+    post_cancel_auto_refund = False
     if (
         new == PaymentStatus.SUCCEEDED
         and payment.target_type == TargetType.BOOKING_INQUIRY.value
@@ -793,9 +800,10 @@ def handle_notification(
     ):
         if obj.status == InquiryStatus.CANCELLED:
             # Race condition guard: booking was cancelled (by customer or expiry sweeper) before webhook arrived.
-            # Do NOT resurrect cancelled inventory; record the payment and log for automatic/manual refund.
+            # Do NOT resurrect cancelled inventory; auto-refund the captured payment right after commit.
+            post_cancel_auto_refund = True
             logger.warning(
-                "Payment %s SUCCEEDED for already-CANCELLED inquiry %s; keeping cancelled to prevent overbooking.",
+                "Payment %s SUCCEEDED for already-CANCELLED inquiry %s; keeping cancelled and scheduling auto-refund.",
                 payment.order_id,
                 obj.reference,
             )
@@ -838,20 +846,42 @@ def handle_notification(
                 logger.error("Could not record vendor ledger earning for %s: %s", payment.order_id, ledger_exc)
 
     if (
-        current == PaymentStatus.SUCCEEDED
+        current in (PaymentStatus.SUCCEEDED, PaymentStatus.PARTIALLY_REFUNDED)
         and new == PaymentStatus.CHARGEDBACK
         and payment.target_type == TargetType.BOOKING_INQUIRY.value
         and obj is not None
     ):
-        try:
-            from app.services import vendor_finance_service
+        already_refunded = _two_dp(payment.refunded_amount or Decimal("0.00"))
+        remaining_charged = max(Decimal("0.00"), _two_dp(payment.amount) - already_refunded)
+        if remaining_charged > Decimal("0.00"):
+            try:
+                from app.services import vendor_finance_service
 
-            with db.begin_nested():
-                vendor_finance_service.record_online_booking_refund(
-                    db, obj, _two_dp(payment.amount), payment.currency
-                )
-        except Exception as ledger_exc:
-            logger.error("Could not record vendor chargeback reversal for %s: %s", payment.order_id, ledger_exc)
+                with db.begin_nested():
+                    vendor_finance_service.record_online_booking_refund(
+                        db,
+                        obj,
+                        remaining_charged,
+                        payment.currency,
+                        entry_type="chargeback_reversal",
+                    )
+            except Exception as ledger_exc:
+                logger.error("Could not record vendor chargeback reversal for %s: %s", payment.order_id, ledger_exc)
+        # Also cancel booking & release stay rooms so disputed reservations don't keep blocking inventory.
+        if obj.status != InquiryStatus.CANCELLED:
+            try:
+                from app.services.booking_inquiry_service import BookingInquiryService
+
+                with db.begin_nested():
+                    obj.status = InquiryStatus.CANCELLED
+                    stamp = _now().strftime("%Y-%m-%d %H:%M UTC")
+                    note = f"[CHARGEBACK on {stamp}: payment {payment.order_id} disputed; inventory released]"
+                    obj.internal_notes = f"{(obj.internal_notes or '').strip()}\n{note}".strip()
+                    db.add(obj)
+                    db.flush()
+                    BookingInquiryService(db)._release_stay_bookings(obj)
+            except Exception as cb_rel_exc:
+                logger.error("Could not release inventory after chargeback for %s: %s", payment.order_id, cb_rel_exc)
 
     if obj is not None:
         target.apply_status(db, obj, new)
@@ -863,6 +893,67 @@ def handle_notification(
         status_code=event.status_code,
     )
     db.commit()  # payment, booking and audit row land together
+
+    if post_cancel_auto_refund and obj is not None and payment.provider_payment_id:
+        try:
+            provider.refund(
+                payment.provider_payment_id,
+                _two_dp(payment.amount),
+                reason=f"Auto-refund: booking {target.reference(obj)} was already cancelled",
+            )
+            payment.status = PaymentStatus.REFUNDED.value
+            payment.refunded_amount = _two_dp(payment.amount)
+            payment.refunded_at = _now()
+            payment.refund_reason = "late_webhook_after_cancel"
+            target.apply_status(db, obj, PaymentStatus.REFUNDED)
+            repo.add_event(
+                payment_id=payment.id,
+                provider=provider.name,
+                raw_payload={
+                    "action": "auto_refund_post_cancel",
+                    "order_id": payment.order_id,
+                    "refund_amount": str(_two_dp(payment.amount)),
+                },
+                signature_valid=True,
+                status_code="-3",
+            )
+            db.commit()
+            return NotifyResult(
+                200,
+                "ok",
+                release_notice=ReleaseNotice(
+                    booking_reference=target.reference(obj),
+                    customer_name=target.customer_name(obj),
+                    customer_email=target.customer_email(obj),
+                    amount=_two_dp(payment.amount),
+                    currency=payment.currency,
+                    order_id=payment.order_id,
+                    reason="late_webhook_after_cancel",
+                    kind=payment.target_type,
+                ),
+            )
+        except Exception as refund_exc:
+            logger.error(
+                "Auto-refund failed for post-cancel payment %s (manual Admin refund required): %s",
+                payment.order_id,
+                refund_exc,
+            )
+            try:
+                repo.add_event(
+                    payment_id=payment.id,
+                    provider=provider.name,
+                    raw_payload={
+                        "action": "auto_refund_post_cancel_failed",
+                        "order_id": payment.order_id,
+                        "error": str(refund_exc)[:300],
+                    },
+                    signature_valid=True,
+                    status_code="0",
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+            return NotifyResult(200, "ok")
 
     if new == PaymentStatus.AUTHORIZED and obj is not None:
         # The team may have answered before the hold landed: settle it straight away.
@@ -900,11 +991,19 @@ def handle_notification(
 def _capture_payment(db: Session, provider, payment: Payment, target, obj) -> PaidNotice:
     """Take the money from a held card. Raises PaymentError when PayHere refuses; the hold stays in place."""
     try:
-        result = provider.capture(
-            payment.authorization_token,
-            _two_dp(payment.amount),
-            note=f"Booking {target.reference(obj)} confirmed",
-        )
+        try:
+            result = provider.capture(
+                payment.authorization_token,
+                _two_dp(payment.amount),
+                note=f"Booking {target.reference(obj)} confirmed",
+                order_id=payment.order_id,
+            )
+        except TypeError:
+            result = provider.capture(
+                payment.authorization_token,
+                _two_dp(payment.amount),
+                note=f"Booking {target.reference(obj)} confirmed",
+            )
     except PaymentProviderError as exc:
         logger.error("Capture failed for %s: %s", payment.order_id, exc)
         raise PaymentError(502, f"The guest's card could not be charged: {exc}")
@@ -912,6 +1011,7 @@ def _capture_payment(db: Session, provider, payment: Payment, target, obj) -> Pa
     now = _now()
     payment.status = PaymentStatus.SUCCEEDED.value
     payment.captured_at = now
+    payment.authorization_token = None  # Clear sensitive token once captured
     if result.provider_payment_id:
         payment.provider_payment_id = result.provider_payment_id
 
@@ -979,6 +1079,7 @@ def _void_payment(
     payment.status = PaymentStatus.VOIDED.value
     payment.voided_at = _now()
     payment.void_reason = reason.value
+    payment.authorization_token = None  # Clear sensitive token once voided
     PaymentRepository(db).add_event(
         payment_id=payment.id,
         provider=provider.name,
@@ -1030,6 +1131,160 @@ def void_for_target(
 FREE_CANCELLATION_HOURS = 24
 LATE_CANCELLATION_REFUND_RATIO = Decimal("0.50")
 
+_CANCELLATION_PRESET_HOURS: dict[str, tuple[int, Decimal, bool]] = {
+    "non_refundable": (0, Decimal("0.00"), True),
+    "flexible_24h": (24, Decimal("0.50"), False),
+    "moderate_48h": (48, Decimal("0.50"), False),
+    "strict_72h": (72, Decimal("0.50"), False),
+    "standard_7d": (7 * 24, Decimal("0.50"), False),
+    "strict_14d": (14 * 24, Decimal("0.50"), False),
+}
+
+
+def _resolve_inquiry_cancellation_policy(
+    db: Optional[Session],
+    inquiry: Optional[BookingInquiry],
+) -> Optional[tuple[int, Decimal, bool]]:
+    """Inspect inquiry cart items & listing policies to derive (free_hours, late_ratio, is_non_refundable).
+
+    Returns None when no custom policy is configured so caller falls back to the 24h / 50% default.
+    """
+    if inquiry is None:
+        return None
+    items = [i for i in (getattr(inquiry, "cart_items", None) or []) if isinstance(i, dict)]
+    if not items:
+        return None
+
+    # 1. Explicit non-refundable rate plan on any line overrides everything
+    for item in items:
+        rp = str(item.get("rate_plan") or item.get("ratePlan") or "").strip().lower()
+        if rp == "non_refundable":
+            return (0, Decimal("0.00"), True)
+
+    if db is None:
+        return None
+
+    from sqlalchemy.exc import OperationalError
+    from app.models.listing import Listing
+    from app.models.stay import StayProperty
+
+    best_hours: Optional[int] = None
+    best_late_ratio: Optional[Decimal] = None
+    found_custom = False
+
+    def _apply_policy(hours: int, ratio: Decimal, non_ref: bool) -> bool:
+        nonlocal best_hours, best_late_ratio, found_custom
+        found_custom = True
+        if non_ref:
+            return True
+        if best_hours is None or hours > best_hours:
+            best_hours = hours
+        if best_late_ratio is None or ratio < best_late_ratio:
+            best_late_ratio = ratio
+        return False
+
+    for item in items:
+        raw_lid = item.get("listing_id") or item.get("listingId")
+        if not raw_lid:
+            continue
+        try:
+            lid = uuid.UUID(str(raw_lid))
+        except (ValueError, TypeError):
+            continue
+
+        listing = None
+        stay = None
+        try:
+            with db.begin_nested():
+                listing = db.get(Listing, lid)
+        except OperationalError:
+            listing = None
+        try:
+            with db.begin_nested():
+                stay = (
+                    db.query(StayProperty)
+                    .filter((StayProperty.id == lid) | (StayProperty.listing_id == lid))
+                    .first()
+                )
+        except OperationalError:
+            stay = None
+
+        if stay is not None and isinstance(stay.policies, dict):
+            policies = stay.policies
+            preset = str(policies.get("cancellationPreset") or policies.get("cancellation_preset") or "").strip().lower()
+            if preset in _CANCELLATION_PRESET_HOURS:
+                h, r, nr = _CANCELLATION_PRESET_HOURS[preset]
+                if _apply_policy(h, r, nr):
+                    return (0, Decimal("0.00"), True)
+                continue
+
+            policy_text = str(policies.get("cancellationPolicy") or policies.get("cancellation_policy") or "").strip().lower()
+            if "non-refundable" in policy_text or "non_refundable" in policy_text or "no refund" in policy_text:
+                return (0, Decimal("0.00"), True)
+
+            window_days = policies.get("cancellationWindowDays")
+            if window_days is None:
+                window_days = policies.get("cancellation_window_days")
+            partial_pct = policies.get("partialRefundPercent")
+            if partial_pct is None:
+                partial_pct = policies.get("partial_refund_percent")
+
+            if window_days is not None or partial_pct is not None:
+                try:
+                    h = max(0, int(window_days) * 24) if window_days is not None else FREE_CANCELLATION_HOURS
+                except (ValueError, TypeError):
+                    h = FREE_CANCELLATION_HOURS
+                try:
+                    if partial_pct is not None:
+                        pct = min(max(Decimal(str(partial_pct)), Decimal("0")), Decimal("100"))
+                        r = (pct / Decimal("100")).quantize(Decimal("0.01"))
+                    else:
+                        r = LATE_CANCELLATION_REFUND_RATIO
+                except Exception:
+                    r = LATE_CANCELLATION_REFUND_RATIO
+                if _apply_policy(h, r, False):
+                    return (0, Decimal("0.00"), True)
+                continue
+
+        if listing is not None:
+            ltype = str(getattr(listing.listing_type, "value", listing.listing_type) or "").lower()
+            extra = None
+            try:
+                with db.begin_nested():
+                    if ltype == "tour":
+                        det = getattr(listing, "tour_detail", None)
+                        extra = getattr(det, "extra_details", None) if det else None
+                    elif ltype == "safari":
+                        det = getattr(listing, "safari_detail", None)
+                        extra = getattr(det, "extra_details", None) if det else None
+                    elif ltype in ("experience", "activity"):
+                        det = getattr(listing, "activity_detail", None)
+                        extra = getattr(det, "extra_details", None) if det else None
+            except OperationalError:
+                extra = None
+
+            if isinstance(extra, dict):
+                preset = str(extra.get("cancellationPreset") or extra.get("cancellation_preset") or "").strip().lower()
+                if preset in _CANCELLATION_PRESET_HOURS:
+                    h, r, nr = _CANCELLATION_PRESET_HOURS[preset]
+                    partial_pct = extra.get("partialRefundPercent")
+                    if not nr and partial_pct is not None:
+                        try:
+                            pct = min(max(Decimal(str(partial_pct)), Decimal("0")), Decimal("100"))
+                            r = (pct / Decimal("100")).quantize(Decimal("0.01"))
+                        except Exception:
+                            pass
+                    if _apply_policy(h, r, nr):
+                        return (0, Decimal("0.00"), True)
+
+    if not found_custom:
+        return None
+    return (
+        best_hours if best_hours is not None else FREE_CANCELLATION_HOURS,
+        best_late_ratio if best_late_ratio is not None else LATE_CANCELLATION_REFUND_RATIO,
+        False,
+    )
+
 
 def calculate_cancellation_refund(
     amount: Decimal,
@@ -1037,14 +1292,35 @@ def calculate_cancellation_refund(
     now: Optional[datetime] = None,
     *,
     full_refund: bool = False,
+    db: Optional[Session] = None,
+    inquiry: Optional[BookingInquiry] = None,
 ) -> tuple[Decimal, str]:
-    """Booking.com-style cancellation refund rule:
+    """Per-listing cancellation refund engine (falls back to 24h full / <24h 50% rule):
     - Vendor/admin rejection (full_refund=True): 100% refund.
-    - Guest cancels >= 24h before check-in / travel start: 100% refund.
-    - Guest cancels < 24h before check-in / travel start: 50% partial refund.
+    - Non-refundable ratePlan or listing preset: 0% refund.
+    - Listing-configured window (Stay policies or Tour/Safari/Experience cancellationPreset):
+      100% refund >= window before start; partialRefundPercent (default 50%) within window.
+    - Default (unconfigured): >= 24h -> 100%, < 24h -> 50%.
     """
     full = _two_dp(amount)
-    if full_refund or service_start_at is None:
+    if full_refund:
+        return full, "full_refund"
+
+    custom = _resolve_inquiry_cancellation_policy(db, inquiry)
+    if custom is not None:
+        free_hours, late_ratio, is_non_refundable = custom
+        if is_non_refundable:
+            return Decimal("0.00"), "non_refundable"
+        if service_start_at is None:
+            return full, "full_refund"
+        now = now or _now()
+        start = service_start_at if service_start_at.tzinfo is not None else service_start_at.replace(tzinfo=timezone.utc)
+        if (start - now) >= timedelta(hours=free_hours):
+            return full, f"cancelled_before_{free_hours}h"
+        refund_amt = _two_dp(full * late_ratio)
+        return refund_amt, f"cancelled_within_{free_hours}h_{int(late_ratio * 100)}pct"
+
+    if service_start_at is None:
         return full, "full_refund"
     now = now or _now()
     start = service_start_at if service_start_at.tzinfo is not None else service_start_at.replace(tzinfo=timezone.utc)
@@ -1061,10 +1337,12 @@ def refund_for_target(
     reason: VoidReason = VoidReason.CANCELLED,
     full_refund: bool = False,
     now: Optional[datetime] = None,
+    raise_on_failure: bool = False,
 ) -> Optional[ReleaseNotice]:
     """Handle cancellation/rejection money reversal for a booking:
     - If still held (`authorized`): void the hold (100% free, 0 charged).
-    - If already captured (`succeeded`): refund 100% (>= 24h or vendor rejected) or 50% (< 24h).
+    - If already captured (`succeeded`): refund according to per-listing cancellation policy
+      (default: 100% >= 24h or vendor rejected, 50% < 24h; 0% for non-refundable).
     """
     held_notice = void_for_target(db, target_type, target_id, reason)
     if held_notice is not None:
@@ -1080,34 +1358,88 @@ def refund_for_target(
     if obj is None:
         return None
 
-    try:
-        provider = get_provider()
-    except PaymentProviderError as exc:
-        logger.error("Cannot refund %s: %s", payment.order_id, exc)
-        return None
-
     start_at = target.service_start_at(obj) if hasattr(target, "service_start_at") else None
     refund_amount, policy_tag = calculate_cancellation_refund(
         _two_dp(payment.amount),
         start_at,
         now=now,
         full_refund=full_refund or reason == VoidReason.REJECTED,
+        db=db,
+        inquiry=obj if payment.target_type == TargetType.BOOKING_INQUIRY.value else None,
     )
+
+    if refund_amount <= Decimal("0.00"):
+        payment.refunded_amount = Decimal("0.00")
+        payment.refund_reason = policy_tag
+        repo.add_event(
+            payment_id=payment.id,
+            provider=payment.provider,
+            raw_payload={
+                "action": "refund_skipped_non_refundable",
+                "order_id": payment.order_id,
+                "refund_amount": "0.00",
+                "policy": policy_tag,
+            },
+            signature_valid=True,
+            status_code="0",
+        )
+        db.commit()
+        logger.info("No refund issued for non-refundable booking %s (%s)", payment.order_id, policy_tag)
+        return ReleaseNotice(
+            booking_reference=target.reference(obj),
+            customer_name=target.customer_name(obj),
+            customer_email=target.customer_email(obj),
+            amount=Decimal("0.00"),
+            currency=payment.currency,
+            order_id=payment.order_id,
+            reason=policy_tag,
+            kind=payment.target_type,
+        )
+
+    try:
+        provider = get_provider()
+    except PaymentProviderError as exc:
+        logger.error("Cannot refund %s: %s", payment.order_id, exc)
+        return None
+
     is_full = refund_amount >= _two_dp(payment.amount)
     description = (
         f"Booking {target.reference(obj)} cancelled (100% refund)"
         if is_full
-        else f"Booking {target.reference(obj)} late cancellation (<24h, 50% refund)"
+        else f"Booking {target.reference(obj)} late cancellation ({policy_tag})"
     )
 
     try:
         provider.refund(payment.provider_payment_id, refund_amount, reason=description)
     except (PaymentProviderError, NotImplementedError) as exc:
         logger.error("Refund failed for %s: %s", payment.order_id, exc)
+        try:
+            with db.begin_nested():
+                repo.add_event(
+                    payment_id=payment.id,
+                    provider=provider.name,
+                    raw_payload={
+                        "action": "refund_failed",
+                        "order_id": payment.order_id,
+                        "attempted_amount": str(refund_amount),
+                        "policy": policy_tag,
+                        "error": str(exc)[:300],
+                    },
+                    signature_valid=True,
+                    status_code="0",
+                )
+            db.commit()
+        except Exception:
+            db.rollback()
+        if raise_on_failure:
+            raise PaymentError(502, f"The payment gateway could not process the refund: {exc}")
         return None
 
+    already_refunded = _two_dp(payment.refunded_amount or Decimal("0.00"))
+    new_total_refunded = min(_two_dp(payment.amount), _two_dp(already_refunded + refund_amount))
+    is_full = new_total_refunded >= _two_dp(payment.amount)
     payment.status = PaymentStatus.REFUNDED.value if is_full else PaymentStatus.PARTIALLY_REFUNDED.value
-    payment.refunded_amount = refund_amount
+    payment.refunded_amount = new_total_refunded
     payment.refunded_at = _now()
     payment.refund_reason = policy_tag
     if is_full:
@@ -1118,9 +1450,10 @@ def refund_for_target(
         try:
             from app.services import vendor_finance_service
 
-            vendor_finance_service.record_online_booking_refund(
-                db, obj, refund_amount, payment.currency
-            )
+            with db.begin_nested():
+                vendor_finance_service.record_online_booking_refund(
+                    db, obj, refund_amount, payment.currency
+                )
         except Exception as ledger_exc:
             logger.error("Could not record vendor refund reversal for %s: %s", payment.order_id, ledger_exc)
     repo.add_event(
@@ -1206,9 +1539,21 @@ def release_stale_holds(db: Session, now: Optional[datetime] = None) -> List[Rel
     return released
 
 
+_SENSITIVE_EVENT_KEYS = frozenset(
+    {
+        "merchant_secret",
+        "secret",
+        "authorization_token",
+        "md5sig",
+        "card_no",
+        "card_holder_name",
+    }
+)
+
+
 def _redact(raw: dict) -> dict:
-    """Keep the audit payload useful but drop anything signature-like we don't need."""
-    return {k: v for k, v in raw.items() if k.lower() not in {"merchant_secret", "secret"}}
+    """Keep the audit payload useful while stripping secrets, tokens, signatures, and card PII."""
+    return {k: v for k, v in raw.items() if k.lower() not in _SENSITIVE_EVENT_KEYS}
 
 
 def can_view_payment(
@@ -1222,6 +1567,433 @@ def can_view_payment(
     obj = target.load(db, payment.target_id) if target else None
     if obj is None:
         return False
-    if user is not None and getattr(obj, "user_id", None) is not None and obj.user_id == user.id:
-        return True
-    return bool(email) and email.strip().lower() == (target.customer_email(obj) or "").strip().lower()
+    if user is not None:
+        if getattr(obj, "user_id", None) is not None and obj.user_id == user.id:
+            return True
+        if getattr(obj, "vendor_id", None) is not None and obj.vendor_id == user.id:
+            return True
+    expected_email = (target.customer_email(obj) or "").strip().lower()
+    return bool(email and expected_email) and email.strip().lower() == expected_email
+
+
+def enrich_payment_target_meta(db: Session, payment: Payment) -> dict:
+    """Resolve booking reference, customer name, and customer email for admin display/receipts."""
+    target = _TARGETS.get(payment.target_type)
+    if target is None:
+        return {"booking_reference": None, "customer_email": None, "customer_name": None}
+    obj = target.load(db, payment.target_id)
+    if obj is None:
+        return {"booking_reference": None, "customer_email": None, "customer_name": None}
+    return {
+        "booking_reference": target.reference(obj),
+        "customer_email": target.customer_email(obj) or None,
+        "customer_name": target.customer_name(obj) or None,
+    }
+
+
+def get_cancellation_refund_preview(db: Session, inquiry: BookingInquiry) -> dict:
+    """Preview what refund (if any) a guest would receive if they cancel right now."""
+    repo = PaymentRepository(db)
+    held = repo.get_held_for_target(TargetType.BOOKING_INQUIRY.value, inquiry.id)
+    if held is not None:
+        return {
+            "has_online_payment": True,
+            "payment_status": held.status,
+            "paid_amount": float(_two_dp(held.amount)),
+            "currency": held.currency,
+            "refund_amount": float(_two_dp(held.amount)),
+            "refund_percent": 100,
+            "policy_tag": "card_hold_release",
+            "is_non_refundable": False,
+            "summary": "Your card hold will be released in full with no charge.",
+        }
+
+    paid = repo.get_succeeded_for_target(TargetType.BOOKING_INQUIRY.value, inquiry.id)
+    if paid is not None:
+        target = _get_target(TargetType.BOOKING_INQUIRY.value)
+        start_at = target.service_start_at(inquiry)
+        amt = _two_dp(paid.amount)
+        already_refunded = _two_dp(paid.refunded_amount or Decimal("0.00"))
+        remaining = max(Decimal("0.00"), amt - already_refunded)
+        refund_amt, policy_tag = calculate_cancellation_refund(
+            amt, start_at, db=db, inquiry=inquiry
+        )
+        refund_amt = min(refund_amt, remaining)
+        pct = int((refund_amt / amt * Decimal("100")).quantize(Decimal("1"))) if amt > 0 else 0
+        is_nr = policy_tag == "non_refundable" or refund_amt <= Decimal("0.00")
+        if is_nr:
+            summary = f"This booking is non-refundable. Cancelling now results in a 0% refund ({paid.currency} 0.00)."
+        elif pct >= 100:
+            summary = f"Eligible for a 100% full refund ({paid.currency} {refund_amt:.2f})."
+        else:
+            summary = (
+                f"Late cancellation policy applies: you will receive a {pct}% partial refund "
+                f"({paid.currency} {refund_amt:.2f} of {paid.currency} {amt:.2f})."
+            )
+        return {
+            "has_online_payment": True,
+            "payment_status": paid.status,
+            "paid_amount": float(amt),
+            "currency": paid.currency,
+            "refund_amount": float(refund_amt),
+            "refund_percent": pct,
+            "policy_tag": policy_tag,
+            "is_non_refundable": is_nr,
+            "summary": summary,
+        }
+
+    return {
+        "has_online_payment": False,
+        "payment_status": None,
+        "paid_amount": 0.0,
+        "currency": str(getattr(inquiry.currency, "value", inquiry.currency) or "LKR"),
+        "refund_amount": 0.0,
+        "refund_percent": 0,
+        "policy_tag": "no_online_charge",
+        "is_non_refundable": False,
+        "summary": "No online card payment was charged for this booking.",
+    }
+
+
+def admin_refund_payment(
+    db: Session,
+    payment_id,
+    *,
+    amount: Optional[Decimal] = None,
+    reason: str = "Admin refund",
+    admin_user: Optional[User] = None,
+) -> tuple[Payment, Optional[ReleaseNotice]]:
+    """Admin manual full or partial refund against live PayHere + atomic vendor ledger reversal."""
+    repo = PaymentRepository(db)
+    payment = repo.get(payment_id, lock=True)
+    if payment is None:
+        raise PaymentError(404, "Payment not found")
+    if payment.status not in (PaymentStatus.SUCCEEDED.value, PaymentStatus.PARTIALLY_REFUNDED.value):
+        raise PaymentError(
+            409,
+            f"Only 'succeeded' or 'partially_refunded' payments can be refunded (current status: '{payment.status}').",
+        )
+    if not payment.provider_payment_id:
+        raise PaymentError(
+            409,
+            "This payment has no PayHere payment_id on file. Run Sync with PayHere first to retrieve it.",
+        )
+
+    paid_total = _two_dp(payment.amount)
+    already_refunded = _two_dp(payment.refunded_amount or Decimal("0.00"))
+    remaining = max(Decimal("0.00"), paid_total - already_refunded)
+    if remaining <= Decimal("0.00"):
+        raise PaymentError(409, "This payment has already been refunded in full.")
+
+    refund_amt = _two_dp(amount) if amount is not None else remaining
+    if refund_amt <= Decimal("0.00") or refund_amt > remaining:
+        raise PaymentError(
+            400,
+            f"Refund amount must be between 0.01 and {remaining:.2f} {payment.currency}.",
+        )
+
+    try:
+        provider = get_provider()
+    except PaymentProviderError as exc:
+        raise PaymentError(503, str(exc))
+
+    clean_reason = (reason or "Admin refund").strip()[:200]
+    try:
+        provider.refund(payment.provider_payment_id, refund_amt, reason=clean_reason)
+    except (PaymentProviderError, NotImplementedError) as exc:
+        repo.add_event(
+            payment_id=payment.id,
+            provider=provider.name,
+            raw_payload={
+                "action": "admin_refund_failed",
+                "order_id": payment.order_id,
+                "attempted_amount": str(refund_amt),
+                "reason": clean_reason,
+                "admin_id": str(admin_user.id) if admin_user else None,
+                "error": str(exc)[:300],
+            },
+            signature_valid=True,
+            status_code="0",
+        )
+        db.commit()
+        raise PaymentError(502, f"PayHere refund failed: {exc}")
+
+    new_total_refunded = _two_dp(already_refunded + refund_amt)
+    is_full = new_total_refunded >= paid_total
+    payment.status = PaymentStatus.REFUNDED.value if is_full else PaymentStatus.PARTIALLY_REFUNDED.value
+    payment.refunded_amount = new_total_refunded
+    payment.refunded_at = _now()
+    payment.refund_reason = clean_reason[:64]
+
+    target = _TARGETS.get(payment.target_type)
+    obj = target.load(db, payment.target_id) if target else None
+    if target and obj is not None:
+        target.apply_status(db, obj, PaymentStatus.REFUNDED if is_full else PaymentStatus.PARTIALLY_REFUNDED)
+        if payment.target_type == TargetType.BOOKING_INQUIRY.value:
+            try:
+                from app.services import vendor_finance_service
+
+                with db.begin_nested():
+                    vendor_finance_service.record_online_booking_refund(
+                        db,
+                        obj,
+                        refund_amt,
+                        payment.currency,
+                        source_override_id=uuid.uuid4() if already_refunded > 0 else None,
+                        description_override=f"Admin refund for {obj.reference} ({clean_reason})",
+                    )
+            except Exception as ledger_exc:
+                logger.error("Admin refund ledger reversal failed for %s: %s", payment.order_id, ledger_exc)
+
+    repo.add_event(
+        payment_id=payment.id,
+        provider=provider.name,
+        raw_payload={
+            "action": "admin_refund",
+            "order_id": payment.order_id,
+            "refund_amount": str(refund_amt),
+            "total_refunded": str(new_total_refunded),
+            "reason": clean_reason,
+            "admin_id": str(admin_user.id) if admin_user else None,
+        },
+        signature_valid=True,
+        status_code="-3",
+    )
+    db.commit()
+    db.refresh(payment)
+
+    notice = (
+        ReleaseNotice(
+            booking_reference=target.reference(obj),
+            customer_name=target.customer_name(obj),
+            customer_email=target.customer_email(obj),
+            amount=refund_amt,
+            currency=payment.currency,
+            order_id=payment.order_id,
+            reason=clean_reason,
+            kind=payment.target_type,
+        )
+        if target and obj is not None
+        else None
+    )
+    return payment, notice
+
+
+def admin_capture_payment(
+    db: Session, payment_id, *, admin_user: Optional[User] = None
+) -> tuple[Payment, Optional[PaidNotice]]:
+    """Admin manual capture of a stuck `authorized` card hold."""
+    repo = PaymentRepository(db)
+    payment = repo.get(payment_id, lock=True)
+    if payment is None:
+        raise PaymentError(404, "Payment not found")
+    if payment.status != PaymentStatus.AUTHORIZED.value:
+        raise PaymentError(409, f"Only 'authorized' holds can be captured (current status: '{payment.status}').")
+    target = _get_target(payment.target_type)
+    obj = target.load(db, payment.target_id)
+    if obj is None:
+        raise PaymentError(404, "Linked booking target not found")
+    try:
+        provider = get_provider()
+    except PaymentProviderError as exc:
+        raise PaymentError(503, str(exc))
+    notice = _capture_payment(db, provider, payment, target, obj)
+    db.refresh(payment)
+    return payment, notice
+
+
+def admin_void_payment(
+    db: Session,
+    payment_id,
+    *,
+    reason: str = "Admin voided card hold",
+    admin_user: Optional[User] = None,
+) -> tuple[Payment, Optional[ReleaseNotice]]:
+    """Admin manual void of a stuck `authorized` card hold."""
+    repo = PaymentRepository(db)
+    payment = repo.get(payment_id, lock=True)
+    if payment is None:
+        raise PaymentError(404, "Payment not found")
+    if payment.status != PaymentStatus.AUTHORIZED.value:
+        raise PaymentError(409, f"Only 'authorized' holds can be voided (current status: '{payment.status}').")
+    target = _get_target(payment.target_type)
+    obj = target.load(db, payment.target_id)
+    if obj is None:
+        raise PaymentError(404, "Linked booking target not found")
+    try:
+        provider = get_provider()
+    except PaymentProviderError as exc:
+        raise PaymentError(503, str(exc))
+    notice = _void_payment(db, provider, payment, target, obj, VoidReason.CANCELLED)
+    if notice is None:
+        raise PaymentError(502, "PayHere could not release the card hold.")
+    db.refresh(payment)
+    return payment, notice
+
+
+def admin_sync_payment(
+    db: Session, payment_id, *, admin_user: Optional[User] = None
+) -> dict:
+    """Reconcile a local payment row against PayHere's `/merchant/v1/payment/search` Retrieval API."""
+    repo = PaymentRepository(db)
+    payment = repo.get(payment_id, lock=True)
+    if payment is None:
+        raise PaymentError(404, "Payment not found")
+
+    try:
+        provider = get_provider()
+    except PaymentProviderError as exc:
+        raise PaymentError(503, str(exc))
+
+    try:
+        lookup = provider.search_payment(payment.order_id)
+    except (PaymentProviderError, NotImplementedError) as exc:
+        raise PaymentError(502, f"Could not query PayHere for order {payment.order_id}: {exc}")
+
+    repo.add_event(
+        payment_id=payment.id,
+        provider=provider.name,
+        raw_payload={
+            "action": "admin_sync",
+            "order_id": payment.order_id,
+            "found": lookup.found,
+            "provider_status": lookup.status.value if lookup.status else lookup.status_code,
+            "provider_payment_id": lookup.provider_payment_id,
+            "admin_id": str(admin_user.id) if admin_user else None,
+        },
+        signature_valid=True,
+        status_code=lookup.status_code or "0",
+    )
+
+    if not lookup.found:
+        db.commit()
+        db.refresh(payment)
+        return {
+            "payment": payment,
+            "provider_found": False,
+            "provider_status": None,
+            "changed": False,
+            "message": "PayHere has no transaction record for this order_id (checkout was likely abandoned).",
+        }
+
+    changed = False
+    if lookup.provider_payment_id and not payment.provider_payment_id:
+        payment.provider_payment_id = lookup.provider_payment_id
+        changed = True
+
+    current = PaymentStatus(payment.status)
+    remote = lookup.status
+    target = _TARGETS.get(payment.target_type)
+    obj = target.load(db, payment.target_id) if target else None
+
+    if remote is not None and remote != current:
+        if current in (PaymentStatus.INITIATED, PaymentStatus.PENDING) or (
+            current in (PaymentStatus.FAILED, PaymentStatus.CANCELLED)
+            and remote in (PaymentStatus.SUCCEEDED, PaymentStatus.AUTHORIZED)
+        ):
+            payment.status = remote.value
+            changed = True
+            if remote == PaymentStatus.SUCCEEDED:
+                payment.captured_at = payment.captured_at or _now()
+                if obj is not None and target is not None:
+                    if payment.target_type == TargetType.BOOKING_INQUIRY.value and obj.status != InquiryStatus.CANCELLED:
+                        if pricing.is_instant_confirmation_cart(db, obj.cart_items) and obj.status not in APPROVED_INQUIRY_STATUSES:
+                            obj.status = InquiryStatus.CONVERTED_TO_BOOKING
+                            db.add(obj)
+                            db.flush()
+                            try:
+                                from app.services.booking_inquiry_service import BookingInquiryService
+
+                                with db.begin_nested():
+                                    BookingInquiryService(db)._auto_provision_stay_bookings(obj, confirm=True, commit=False)
+                            except Exception as prov_exc:
+                                logger.error("Sync provisioning failed for %s: %s", obj.reference, prov_exc)
+                        try:
+                            from app.services import vendor_finance_service
+
+                            with db.begin_nested():
+                                vendor_finance_service.record_online_booking_earning(
+                                    db,
+                                    obj,
+                                    _two_dp(payment.amount),
+                                    payment.currency,
+                                    service_start_at=target.service_start_at(obj),
+                                )
+                        except Exception as ledger_exc:
+                            logger.error("Sync ledger recording failed for %s: %s", payment.order_id, ledger_exc)
+                    target.apply_status(db, obj, PaymentStatus.SUCCEEDED)
+            elif remote == PaymentStatus.AUTHORIZED:
+                if lookup.authorization_token:
+                    payment.authorization_token = lookup.authorization_token
+                payment.authorized_at = payment.authorized_at or _now()
+                payment.hold_expires_at = payment.hold_expires_at or (
+                    payment.authorized_at + timedelta(hours=settings.PAYMENT_HOLD_SLA_HOURS)
+                )
+
+    db.commit()
+    db.refresh(payment)
+    return {
+        "payment": payment,
+        "provider_found": True,
+        "provider_status": remote.value if remote else lookup.status_code,
+        "changed": changed,
+        "message": (
+            f"Synced with PayHere: status updated to '{payment.status}'."
+            if changed
+            else f"In sync with PayHere (status: '{payment.status}')."
+        ),
+    }
+
+
+def get_payment_receipt_payload(db: Session, payment: Payment) -> dict:
+    """Build structured tax-invoice / receipt metadata for a payment."""
+    meta = enrich_payment_target_meta(db, payment)
+    amount = _two_dp(payment.amount)
+    subtotal = amount
+    taxes = Decimal("0.00")
+    lines: list[dict] = []
+
+    if payment.target_type == TargetType.BOOKING_INQUIRY.value:
+        inq = db.get(BookingInquiry, payment.target_id)
+        if inq is not None:
+            raw_sub = _two_dp(inq.subtotal or 0)
+            raw_tot = _two_dp(inq.total or 0)
+            if raw_sub > 0 and raw_tot > 0 and raw_sub <= raw_tot:
+                ratio = raw_sub / raw_tot
+                subtotal = _two_dp(amount * ratio)
+                taxes = _two_dp(amount - subtotal)
+            for item in (inq.cart_items or []):
+                if isinstance(item, dict):
+                    lines.append(
+                        {
+                            "title": str(item.get("title") or "Travel Service"),
+                            "travel_date": str(item.get("travel_date") or item.get("travelDate") or "")[:10],
+                            "travel_date_end": str(item.get("travel_date_end") or item.get("travelDateEnd") or "")[:10] or None,
+                            "travel_count": int(item.get("travel_count") or item.get("travelCount") or 1),
+                        }
+                    )
+
+    invoice_no = f"INV-{payment.created_at.strftime('%Y%m')}-{str(payment.id)[:8].upper()}"
+    return {
+        "invoice_number": invoice_no,
+        "payment_id": str(payment.id),
+        "order_id": payment.order_id,
+        "provider": payment.provider,
+        "provider_payment_id": payment.provider_payment_id,
+        "status": payment.status,
+        "booking_reference": meta["booking_reference"],
+        "customer_name": meta["customer_name"] or "Guest",
+        "customer_email": meta["customer_email"] or "",
+        "currency": payment.currency,
+        "subtotal": float(subtotal),
+        "taxes": float(taxes),
+        "total": float(amount),
+        "refunded_amount": float(_two_dp(payment.refunded_amount)) if payment.refunded_amount else 0.0,
+        "issued_at": (payment.captured_at or payment.created_at).isoformat(),
+        "lines": lines,
+        "merchant": {
+            "name": "Travel Ready Tours (Pvt) Ltd",
+            "country": "Sri Lanka",
+            "support_email": settings.INQUIRY_EMAIL or settings.EMAIL_FROM or "info@travelreadytours.com",
+        },
+    }

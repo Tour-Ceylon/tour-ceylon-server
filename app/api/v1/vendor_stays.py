@@ -1,5 +1,5 @@
 import logging
-from datetime import date
+from datetime import date, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.config.database import get_db
+from app.core.cache import invalidate_namespaces
 from app.integrations import storage
 from app.integrations.storage import StorageError
 from app.models.enum import StayBookingStatus, UserRole
@@ -89,6 +90,7 @@ def ensure_property_access(current_user: User, repo: StayRepository, property_id
             
     if property_record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stay property not found")
+    invalidate_namespaces("stays", "listings")
     return property_record
 
 
@@ -115,6 +117,7 @@ def patch_stay_property(
 
     if property_record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stay property not found")
+    invalidate_namespaces("stays", "listings")
     return property_record
 
 
@@ -188,7 +191,9 @@ def create_stay_property(
     repo: StayRepository = Depends(get_stay_repository),
 ):
     try:
-        return repo.create_for_vendor(current_user.id, payload)
+        created = repo.create_for_vendor(current_user.id, payload)
+        invalidate_namespaces("stays", "listings")
+        return created
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except StorageError as exc:
@@ -241,6 +246,7 @@ def update_stay_property(
 
     if property_record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stay property not found")
+    invalidate_namespaces("stays", "listings")
     return property_record
 
 
@@ -468,31 +474,59 @@ def update_property_booking_status(
     inquiry_ref = (stay_booking.metadata_json or {}).get("inquiry_reference")
     if inquiry_ref:
         inquiry = db.query(BookingInquiry).filter(BookingInquiry.reference == inquiry_ref).first()
+    if inquiry is None:
+        inquiry = service._find_inquiry(stay_booking)
+        if inquiry is not None and not inquiry_ref:
+            inquiry_ref = inquiry.reference
 
     if new_status == StayBookingStatus.CANCELLED:
         if inquiry is not None:
             BookingInquiryService(db).transition_status(inquiry, InquiryStatus.CANCELLED)
+            if stay_booking.status != StayBookingStatus.CANCELLED:
+                stay_booking.status = StayBookingStatus.CANCELLED
+                parent = db.query(Booking).filter(Booking.id == stay_booking.booking_id).first()
+                if parent and parent.status != BookingStatus.CANCELLED:
+                    parent.status = BookingStatus.CANCELLED
+                db.commit()
         else:
             stay_booking.status = StayBookingStatus.CANCELLED
             parent = db.query(Booking).filter(Booking.id == stay_booking.booking_id).first()
             if parent:
                 parent.status = BookingStatus.CANCELLED
+            db.flush()
+            room_type_ids = {room.room_type_id for room in (stay_booking.rooms or [])}
+            if room_type_ids and stay_booking.check_in_date and stay_booking.check_out_date:
+                StayInventoryService(db).refresh_calendar(
+                    stay_booking.property_id,
+                    room_type_ids,
+                    stay_booking.check_in_date,
+                    stay_booking.check_out_date - timedelta(days=1),
+                )
             db.commit()
-    else:
-        stay_booking.status = new_status
-        parent = db.query(Booking).filter(Booking.id == stay_booking.booking_id).first()
-        if parent:
-            parent.status = BookingStatus.CONFIRMED if new_status == StayBookingStatus.CONFIRMED else BookingStatus.PENDING
-        if inquiry is not None:
-            inquiry.status = "quoted" if new_status == StayBookingStatus.CONFIRMED else "pending_contact"
-        db.commit()
+    elif new_status == StayBookingStatus.CONFIRMED and inquiry is not None:
+        was_approved = inquiry.status in (InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING)
+        BookingInquiryService(db).transition_status(inquiry, InquiryStatus.CONVERTED_TO_BOOKING)
+        if stay_booking.status != StayBookingStatus.CONFIRMED:
+            stay_booking.status = StayBookingStatus.CONFIRMED
+            parent = db.query(Booking).filter(Booking.id == stay_booking.booking_id).first()
+            if parent and parent.status != BookingStatus.CONFIRMED:
+                parent.status = BookingStatus.CONFIRMED
+            db.commit()
 
-        if new_status == StayBookingStatus.CONFIRMED and inquiry is not None:
+        if not was_approved:
             try:
                 from app.services.inquiry_approval import notify_inquiry_approved
                 notify_inquiry_approved(db, inquiry)
             except Exception as exc:
                 logger.error(f"Failed to send confirmation email for {inquiry_ref}: {exc}")
+    else:
+        stay_booking.status = new_status
+        parent = db.query(Booking).filter(Booking.id == stay_booking.booking_id).first()
+        if parent:
+            parent.status = BookingStatus.CONFIRMED if new_status == StayBookingStatus.CONFIRMED else BookingStatus.PENDING
+        if inquiry is not None and inquiry.status not in (InquiryStatus.CONVERTED_TO_BOOKING, InquiryStatus.CANCELLED):
+            inquiry.status = InquiryStatus.PENDING_CONTACT
+        db.commit()
 
     db.refresh(stay_booking)
     return service.build_booking_response(stay_booking)

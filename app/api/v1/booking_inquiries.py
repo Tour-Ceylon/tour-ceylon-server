@@ -1,7 +1,8 @@
-from typing import List
+from datetime import datetime
+from typing import List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, status, BackgroundTasks, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ValidationError
 from sqlalchemy.orm import Session, joinedload
@@ -289,6 +290,28 @@ def get_booking_inquiry_by_reference(
     return view
 
 
+@router.get("/reference/{reference}/cancel-preview")
+def preview_booking_inquiry_cancellation(
+    reference: str,
+    request: Request,
+    email: str = Query(..., description="Customer email used to book"),
+    db: Session = Depends(get_db),
+):
+    """Preview the exact cancellation refund policy (0%, 50%, 100%) before a guest confirms cancellation."""
+    from app.payments import service as payment_service
+
+    client_ip = request.client.host if request.client else "unknown"
+    enforce_public_booking_rate_limit(client_ip)
+    inq = (
+        db.query(BookingInquiry)
+        .filter(BookingInquiry.reference == reference.strip().upper())
+        .first()
+    )
+    if not inq or (inq.email or "").strip().lower() != email.strip().lower():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No request found for that reference and email")
+    return payment_service.get_cancellation_refund_preview(db, inq)
+
+
 @router.post("/reference/{reference}/cancel", response_model=BookingInquiryPublicView, response_model_by_alias=True)
 def cancel_booking_inquiry_by_reference(
     reference: str,
@@ -309,28 +332,36 @@ def cancel_booking_inquiry_by_reference(
 
 @router.get("/", dependencies=[Depends(require_role([UserRole.ADMIN]))], response_model=BookingInquiryListResponse)
 def search_booking_inquiries(
-    email: str = None,
-    status: InquiryStatus = None,
-    nationality: str = None,
+    email: Optional[str] = None,
+    search: Optional[str] = None,
+    status: Optional[InquiryStatus] = None,
+    status_filter: Optional[InquiryStatus] = Query(default=None, description="Alias for status"),
+    created_from: Optional[datetime] = None,
+    created_to: Optional[datetime] = None,
+    nationality: Optional[str] = None,
     page: int = 1,
     per_page: int = 20,
     db: Session = Depends(get_db)
 ):
-    """Search booking inquiries with optional filters"""
+    """Search booking inquiries with optional filters (supports both status and status_filter)."""
     try:
         service = get_booking_inquiry_service(db)
-        
+        effective_status = status or status_filter
+
         search_params = BookingInquirySearchParams(
             email=email,
-            status=status,
+            search=search,
+            status=effective_status,
+            created_from=created_from,
+            created_to=created_to,
             nationality=nationality,
             page=page,
             per_page=per_page
         )
-        
+
         result = service.search_inquiries(search_params)
         return result
-        
+
     except HTTPException:
         db.rollback()
         raise

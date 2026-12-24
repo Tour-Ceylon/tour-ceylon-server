@@ -21,7 +21,7 @@ class HotelDetail(Base, UUIDMixin):
         nullable=False
     )
 
-    star_rating = Column(Integer, nullable=False)
+    star_rating = Column(Integer, nullable=True)
 
     check_in_time = Column(Time, nullable=False)
 

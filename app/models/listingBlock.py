@@ -11,6 +11,7 @@ class ListingBlock(Base, UUIDMixin, TimestampMixin):
     
     start_date = Column(Date, nullable=False)
     end_date = Column(Date, nullable=False)
+    time_slot = Column(String(60), nullable=True)
     reason = Column(String, nullable=True)
     block_type = Column(String, nullable=True)
 

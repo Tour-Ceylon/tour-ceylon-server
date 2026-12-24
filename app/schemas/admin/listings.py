@@ -38,7 +38,8 @@ class DestinationRef(BaseModel):
 
 class AdminHotelDetail(BaseModel):
     property_type: PropertyType = Field(alias="propertyType")
-    star_rating: int = Field(alias="starRating")
+    # Nullable: a stay with no rating yet must not 500 the admin snapshot.
+    star_rating: int | None = Field(default=None, alias="starRating")
     check_in_time: str = Field(alias="checkInTime")
     check_out_time: str = Field(alias="checkOutTime")
     child_policy: str | None = Field(default=None, alias="childPolicy")
@@ -103,6 +104,7 @@ class AdminTourDetail(BaseModel):
     child_policy: str | None = Field(default=None, alias="childPolicy")
     accessibility_info: str | None = Field(default=None, alias="accessibilityInfo")
     pricing_config: dict | None = Field(default=None, alias="pricingConfig")
+    extra_details: dict | None = Field(default=None, alias="extraDetails")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
@@ -238,7 +240,7 @@ class AdminListingMediaResponse(AdminListingMedia):
 
 
 class ListingVariantPriceInput(BaseModel):
-    amount: float = Field(ge=0)
+    amount: float = Field(ge=0, le=10_000_000)
     currency: CurrencyCode
     priority: int = Field(ge=0)
 
@@ -246,10 +248,11 @@ class ListingVariantPriceInput(BaseModel):
 
 
 class ListingVariantAdminInput(BaseModel):
+    id: UUID | None = None
     name: str = Field(min_length=1)
     booking_unit: BookingUnit = Field(alias="bookingUnit")
-    capacity_min: int | None = Field(default=None, alias="capacityMin", ge=0)
-    capacity_max: int | None = Field(default=None, alias="capacityMax", ge=0)
+    capacity_min: int | None = Field(default=None, alias="capacityMin", ge=0, le=1000)
+    capacity_max: int | None = Field(default=None, alias="capacityMax", ge=0, le=1000)
     is_default: bool = Field(default=False, alias="isDefault")
     pricing: ListingVariantPriceInput
 

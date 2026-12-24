@@ -4,6 +4,7 @@ import io
 import mimetypes
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 from urllib.parse import quote
 from uuid import uuid4
@@ -116,6 +117,29 @@ def build_key(kind: str, owner_id: object, ext: str) -> str:
     safe_ext = _UNSAFE_SEGMENT.sub("", str(ext).strip().lstrip(".").lower()) or "bin"
     prefix = str(settings.STORAGE_KEY_PREFIX).strip("/")
     parts = [prefix, safe_kind, safe_owner, f"{uuid4().hex}.{safe_ext}"]
+    return "/".join(part for part in parts if part)
+
+
+def build_finance_slip_key(
+    direction: str,
+    vendor_id: object,
+    ext: str,
+    when: datetime | None = None,
+) -> str:
+    """Key for a bank slip, grouped like a folder tree in R2 (R2 has no real folders; the prefix is the folder).
+
+    - incoming: {prefix}/finance-slips/incoming/{YYYY-MM}/{vendor_id}/{uuid}.{ext}
+      (vendor bank deposit receipts paying commission to Travel Ready Tours)
+    - outgoing: {prefix}/finance-slips/outgoing/{YYYY-MM}/{vendor_id}/{uuid}.{ext}
+      (admin CEFT payout slips proving Travel Ready Tours paid a vendor)
+    """
+    if direction not in ("incoming", "outgoing"):
+        raise ValueError("direction must be 'incoming' or 'outgoing'")
+    month_bucket = (when or datetime.now(timezone.utc)).strftime("%Y-%m")
+    safe_vendor = _UNSAFE_SEGMENT.sub("", str(vendor_id)) or "unknown"
+    safe_ext = _UNSAFE_SEGMENT.sub("", str(ext).strip().lstrip(".").lower()) or "bin"
+    prefix = str(settings.STORAGE_KEY_PREFIX).strip("/")
+    parts = [prefix, "finance-slips", direction, month_bucket, safe_vendor, f"{uuid4().hex}.{safe_ext}"]
     return "/".join(part for part in parts if part)
 
 

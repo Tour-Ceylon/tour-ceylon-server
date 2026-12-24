@@ -220,6 +220,12 @@ def list_vendor_booking_inquiries(
                 "variantId": str(item.get("variant_id") or item.get("variantId")) if (item.get("variant_id") or item.get("variantId")) else None,
                 "variantName": item.get("variant_name") or item.get("variantName"),
                 "bookingUnit": item.get("booking_unit") or item.get("bookingUnit"),
+                "selectedTimeSlot": item.get("selected_time_slot") or item.get("selectedTimeSlot") or item.get("time_slot"),
+                "selectedAddOns": item.get("selected_add_ons") or item.get("selectedAddOns"),
+                "adultCount": item.get("adult_count") if item.get("adult_count") is not None else item.get("adultCount"),
+                "childCount": item.get("child_count") if item.get("child_count") is not None else item.get("childCount"),
+                "ratePlan": item.get("rate_plan") or item.get("ratePlan"),
+                "jeepCount": item.get("jeep_count") if item.get("jeep_count") is not None else item.get("jeepCount"),
                 "dateChange": item.get("date_change") or item.get("dateChange"),
             })
 
@@ -374,24 +380,26 @@ def send_inquiry_payment_link(
     current_user: User = Depends(require_approved_vendor_or_admin),
     db: Session = Depends(get_db),
 ):
-    """Email the guest a fresh pay link for an approved stay request (for example after the first one expired)."""
+    """Email the guest a fresh pay link for an approved booking request (Stays, Safaris, Tours, or Experiences)."""
+    from app.integrations.email_provider import email_provider
     from app.payments.offers import build_inquiry_offer
-    from app.services.inquiry_approval import notify_inquiry_approved
+    from app.services.booking_inquiry_service import BookingInquiryService
 
     inq = db.query(BookingInquiry).filter(BookingInquiry.id == inquiry_id).first()
     if not inq:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking inquiry not found")
     ensure_can_manage_inquiry(db, inq, current_user)
 
-    offer = build_inquiry_offer(db, inq)
+    offer = build_inquiry_offer(db, inq, require_stay=False)
     if offer is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="No payment link can be sent: the request must be an approved stay that is not yet paid, and online payments must be on.",
+            detail="No payment link can be sent: the request must be approved, not yet paid, verifiable in price, and online payments must be enabled.",
         )
-    sent = notify_inquiry_approved(db, inq)
+    detailed = BookingInquiryService(db).get_inquiry_by_id(inq.id)
+    sent = bool(email_provider.send_stay_payment_request(detailed, offer)) if detailed is not None else False
     return {
-        "sent": bool(sent),
+        "sent": sent,
         "paymentUrl": offer.url,
         "expiresAt": offer.expires_at.isoformat(),
         "message": "Payment link emailed to the guest." if sent else "The email could not be sent. Copy the link and send it to the guest yourself.",

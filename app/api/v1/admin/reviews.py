@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import require_role
 from app.config.database import get_db
+from app.core.cache import invalidate_namespaces
 from app.models.enum import ReviewStatus, UserRole
 from app.models.listing import Listing
 from app.models.review import Review
@@ -67,6 +68,7 @@ def set_review_status(review_id: UUID, body: ReviewStatusBody, db: Session = Dep
     review.status = body.status
     db.commit()
     db.refresh(review)
+    invalidate_namespaces("reviews", "listings")
     listing = db.get(Listing, review.listing_id)
     user = db.get(User, review.user_id)
     return _row(review, listing.title if listing else None, user.email if user else None)

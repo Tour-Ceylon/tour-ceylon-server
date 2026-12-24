@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile,
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_role
+from app.core.cache import invalidate_namespaces
 from app.models.enum import UserRole
 
 from app.api.errors import AdminAPIError
@@ -403,7 +404,9 @@ async def update_listing_status(
     service: AdminDashboardService = Depends(get_admin_service),
     current_user: User = Depends(require_role([UserRole.ADMIN])),
 ):
-    return service.update_listing_status(category, listing_id, payload.status, reason=payload.reason)
+    result = service.update_listing_status(category, listing_id, payload.status, reason=payload.reason)
+    invalidate_namespaces("listings", "stays")
+    return result
 
 
 @router.put(
@@ -433,12 +436,14 @@ async def update_listing(
         if listing.vendor_id != current_user.id:
             raise AdminAPIError(status_code=status.HTTP_403_FORBIDDEN, message="Not authorized to edit this listing")
 
-    return service.update_listing(
+    result = service.update_listing(
         category,
         listing_id,
         payload.model_dump(by_alias=False, exclude_unset=True),
         current_user=current_user,
     )
+    invalidate_namespaces("listings", "stays")
+    return result
 
 
 @router.put(
@@ -467,12 +472,14 @@ async def update_listing_any(
 
     raw_type = listing.listing_type.value if hasattr(listing.listing_type, "value") else str(listing.listing_type)
     cat = "stay" if raw_type == ListingType.HOTEL.value else raw_type
-    return service.update_listing(
+    result = service.update_listing(
         cat,
         listing_id,
         payload.model_dump(by_alias=False, exclude_unset=True),
         current_user=current_user,
     )
+    invalidate_namespaces("listings", "stays")
+    return result
 
 
 @router.delete("/{category}/{listing_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -483,6 +490,7 @@ async def delete_listing(
     current_user: User = Depends(require_role([UserRole.ADMIN])),
 ):
     service.delete_listing(category, listing_id)
+    invalidate_namespaces("listings", "stays")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -504,7 +512,9 @@ def upload_listing_media(
     _ensure_category_matches_listing(service, category, listing_id, current_user)
     norm_alt_texts = [alt_texts] if isinstance(alt_texts, str) else alt_texts
     norm_sort_orders = [sort_orders] if isinstance(sort_orders, int) else sort_orders
-    return service.upload_listing_media(listing_id, files, norm_alt_texts, is_primary, norm_sort_orders)
+    result = service.upload_listing_media(listing_id, files, norm_alt_texts, is_primary, norm_sort_orders)
+    invalidate_namespaces("listings", "stays")
+    return result
 
 
 @router.get(
@@ -536,7 +546,9 @@ async def set_listing_primary_media(
     _ensure_category_matches_listing(service, category, listing_id, current_user)
     if not payload.is_primary:
         raise AdminAPIError(status_code=status.HTTP_400_BAD_REQUEST, message="is_primary must be true")
-    return service.set_primary(MediaOwnerType.LISTING, listing_id, media_id)
+    result = service.set_primary(MediaOwnerType.LISTING, listing_id, media_id)
+    invalidate_namespaces("listings", "stays")
+    return result
 
 
 @router.patch(
@@ -582,5 +594,7 @@ def delete_listing_media(
     current_user: User = Depends(get_current_user),
 ):
     _ensure_category_matches_listing(service, category, listing_id, current_user)
-    return service.delete_media(MediaOwnerType.LISTING, listing_id, media_id)
+    result = service.delete_media(MediaOwnerType.LISTING, listing_id, media_id)
+    invalidate_namespaces("listings", "stays")
+    return result
 

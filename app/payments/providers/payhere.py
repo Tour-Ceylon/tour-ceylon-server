@@ -6,7 +6,7 @@ import threading
 import time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Mapping, Optional
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
@@ -18,6 +18,7 @@ from app.payments.base import (
     NormalizedPaymentEvent,
     PaymentProvider,
     PaymentProviderError,
+    ProviderPaymentLookup,
 )
 from app.payments.constants import PaymentStatus
 
@@ -64,6 +65,19 @@ def _sanitize_phone(phone: Optional[str]) -> str:
     if cleaned.startswith("+940") and len(cleaned) >= 12:
         cleaned = "+94" + cleaned[4:]
     return cleaned or "0770000000"
+
+
+def _append_query_params(url: str, extra: Dict[str, str]) -> str:
+    """Safely append query params to a return/cancel URL without overwriting existing params."""
+    clean = (url or "").strip()
+    if not clean:
+        return clean
+    parsed = urlparse(clean)
+    existing = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    for k, v in extra.items():
+        if v and k not in existing:
+            existing[k] = v
+    return urlunparse(parsed._replace(query=urlencode(existing)))
 
 
 class PayHereProvider(PaymentProvider):
@@ -150,6 +164,13 @@ class PayHereProvider(PaymentProvider):
             clean_city = "Colombo"
         return_url = (request.return_url or settings.CLIENT_RETURN_URL or "").strip()
         cancel_url = (request.cancel_url or settings.CLIENT_CANCEL_URL or "").strip()
+        return_url = _append_query_params(
+            return_url,
+            {
+                "payment_id": request.internal_payment_id,
+                "ref": request.internal_reference,
+            },
+        )
         return {
             "merchant_id": self._merchant_id,
             "return_url": return_url,
@@ -215,31 +236,134 @@ class PayHereProvider(PaymentProvider):
             )
             return token
 
+    def _invalidate_token(self) -> None:
+        with _token_lock:
+            _token_cache.update(token=None, expires_at=0.0)
+
+    def _merchant_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Call PayHere Merchant API with automatic single-retry on 401 token expiry."""
+        last_response = None
+        last_data: Dict[str, Any] = {}
+        for attempt in range(2):
+            token = self._access_token()
+            headers = {"Authorization": f"Bearer {token}"}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            try:
+                if method.upper() == "GET":
+                    response = httpx.get(
+                        f"{self.api_base}{path}",
+                        headers=headers,
+                        params=params,
+                        timeout=API_TIMEOUT_SECONDS,
+                    )
+                else:
+                    response = httpx.post(
+                        f"{self.api_base}{path}",
+                        headers=headers,
+                        json=body,
+                        timeout=API_TIMEOUT_SECONDS,
+                    )
+            except httpx.HTTPError as exc:
+                raise PaymentProviderError(f"Could not reach PayHere: {type(exc).__name__}")
+
+            try:
+                data = response.json()
+            except ValueError:
+                data = {}
+
+            last_response = response
+            last_data = data
+            if response.status_code == 401 and attempt == 0:
+                self._invalidate_token()
+                continue
+            break
+
+        if last_response is None:
+            raise PaymentProviderError("Could not reach PayHere")
+        if last_response.status_code == 401:
+            self._invalidate_token()
+        if last_response.status_code != 200 or str(last_data.get("status")) != "1":
+            message = str(last_data.get("msg") or f"HTTP {last_response.status_code}")
+            raise PaymentProviderError(f"PayHere declined the request: {message}")
+        return last_data
+
     def _merchant_post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
         """POST to the Merchant API. Returns the JSON body, raises PaymentProviderError otherwise."""
-        token = self._access_token()
-        try:
-            response = httpx.post(
-                f"{self.api_base}{path}",
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                json=body,
-                timeout=API_TIMEOUT_SECONDS,
-            )
-        except httpx.HTTPError as exc:
-            raise PaymentProviderError(f"Could not reach PayHere: {type(exc).__name__}")
+        return self._merchant_request("POST", path, body=body)
+
+    def _merchant_get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """GET from the Merchant API. Returns the JSON body, raises PaymentProviderError otherwise."""
+        return self._merchant_request("GET", path, params=params)
+
+    def search_payment(self, order_id: str) -> ProviderPaymentLookup:
+        """Query PayHere Retrieval API (`/merchant/v1/payment/search`) for an order's authoritative state."""
+        if not self.supports_hold:
+            raise PaymentProviderError("PayHere Merchant API lookup requires PAYHERE_APP_ID and PAYHERE_APP_SECRET")
+        if not order_id:
+            raise PaymentProviderError("order_id is required")
 
         try:
-            data = response.json()
-        except ValueError:
-            data = {}
-        if response.status_code == 401:
-            _token_cache.update(token=None, expires_at=0.0)  # force a fresh token next time
-        if response.status_code != 200 or str(data.get("status")) != "1":
-            message = str(data.get("msg") or f"HTTP {response.status_code}")
-            raise PaymentProviderError(f"PayHere declined the request: {message}")
-        return data
+            data = self._merchant_get("/payment/search", params={"order_id": order_id})
+        except PaymentProviderError as exc:
+            if "no payment" in str(exc).lower() or "not found" in str(exc).lower():
+                return ProviderPaymentLookup(found=False, order_id=order_id, raw={"msg": str(exc)})
+            raise
 
-    def capture(self, authorization_token: str, amount: Decimal, note: str = "") -> CaptureResult:
+        items = data.get("data")
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list) or not items:
+            return ProviderPaymentLookup(found=False, order_id=order_id, raw=data)
+
+        # Prefer the most recent matching payment record (highest payment_id or last entry)
+        matched = [row for row in items if isinstance(row, dict) and str(row.get("order_id") or "") == order_id]
+        row = matched[-1] if matched else items[-1]
+        if not isinstance(row, dict):
+            return ProviderPaymentLookup(found=False, order_id=order_id, raw=data)
+
+        raw_status = str(row.get("status") or "").strip().upper()
+        status_map = {
+            "RECEIVED": (PaymentStatus.SUCCEEDED, "2"),
+            "PAID": (PaymentStatus.SUCCEEDED, "2"),
+            "AUTHORIZED": (PaymentStatus.AUTHORIZED, "3"),
+            "PENDING": (PaymentStatus.PENDING, "0"),
+            "REFUNDED": (PaymentStatus.REFUNDED, "-3"),
+            "CHARGEDBACK": (PaymentStatus.CHARGEDBACK, "-3"),
+            "FAILED": (PaymentStatus.FAILED, "-2"),
+            "CANCELLED": (PaymentStatus.CANCELLED, "-1"),
+            "CANCELED": (PaymentStatus.CANCELLED, "-1"),
+        }
+        mapped_status, mapped_code = status_map.get(raw_status, (None, raw_status or None))
+
+        amount: Optional[Decimal] = None
+        if row.get("amount") is not None:
+            try:
+                amount = Decimal(str(row.get("amount")))
+            except InvalidOperation:
+                amount = None
+
+        payment_id = row.get("payment_id")
+        return ProviderPaymentLookup(
+            found=True,
+            order_id=order_id,
+            provider_payment_id=str(payment_id) if payment_id is not None else None,
+            status=mapped_status,
+            status_code=mapped_code,
+            amount=amount,
+            currency=str(row.get("currency") or "").upper() or None,
+            authorization_token=(row.get("authorization_token") or None),
+            raw=row,
+        )
+
+    def capture(self, authorization_token: str, amount: Decimal, note: str = "", order_id: str = "") -> CaptureResult:
         if not authorization_token:
             raise PaymentProviderError("There is no card hold to capture")
         body: Dict[str, Any] = {
@@ -253,7 +377,14 @@ class PayHereProvider(PaymentProvider):
         except PaymentProviderError as exc:
             if "already captured" in str(exc).lower():
                 logger.info("PayHere reports authorization already captured; treating capture as succeeded")
-                return CaptureResult(provider_payment_id=None, message=str(exc))
+                recovered_id = None
+                if order_id and self.supports_hold:
+                    try:
+                        lookup = self.search_payment(order_id)
+                        recovered_id = lookup.provider_payment_id
+                    except Exception:
+                        recovered_id = None
+                return CaptureResult(provider_payment_id=recovered_id, message=str(exc))
             raise
         details = data.get("data") or {}
         payment_id = details.get("payment_id")
@@ -283,14 +414,21 @@ class PayHereProvider(PaymentProvider):
             raise PaymentProviderError("There is no PayHere payment_id to refund")
         if amount <= 0:
             raise PaymentProviderError("Refund amount must be greater than zero")
-        self._merchant_post(
-            "/payment/refund",
-            {
-                "payment_id": str(provider_payment_id),
-                "description": (reason or "Booking cancelled")[:200],
-                "amount": format_amount(amount),
-            },
-        )
+        try:
+            self._merchant_post(
+                "/payment/refund",
+                {
+                    "payment_id": str(provider_payment_id),
+                    "description": (reason or "Booking cancelled")[:200],
+                    "amount": format_amount(amount),
+                },
+            )
+        except PaymentProviderError as exc:
+            lowered = str(exc).lower()
+            if "already refunded" in lowered:
+                logger.info("PayHere reports payment %s already refunded; treating as succeeded", provider_payment_id)
+                return
+            raise
 
     # ── webhook ───────────────────────────────────────────────────────────────
 

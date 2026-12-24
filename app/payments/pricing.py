@@ -18,7 +18,8 @@ from sqlalchemy.orm import Session
 from app.models.enum import ListingType
 from app.models.listing import Listing
 from app.models.stay import StayProperty, StayRoomType
-from app.payments.errors import PaymentError
+from app.payments.errors import PaymentError, PriceMismatchError
+from app.services.stay_pricing import compute_effective_stay_room_price
 
 TAX_RATE = Decimal("0.12")
 CENT = Decimal("0.01")
@@ -142,6 +143,17 @@ def is_instant_confirmation_cart(db: Session, cart_items: Any) -> bool:
             return False
 
         ltype = str(getattr(listing.listing_type, "value", listing.listing_type) or "").lower()
+        if ltype == "tour":
+            try:
+                with db.begin_nested():
+                    detail = getattr(listing, "tour_detail", None)
+                extra = getattr(detail, "extra_details", None) if detail else None
+                if isinstance(extra, dict) and extra.get("instantConfirmation") is True:
+                    continue
+            except Exception:
+                pass
+            return False
+
         if ltype not in INSTANT_CONFIRMATION_TYPES:
             return False
 
@@ -175,6 +187,109 @@ def is_instant_confirmation_cart(db: Session, cart_items: Any) -> bool:
     return True
 
 
+def _price_selected_addons(db: Session, listing_id: UUID, item: dict, currency: str) -> Decimal:
+    """Server-side verification for optional ListingAddOn entries attached to a cart item."""
+    raw_addons = _get(item, "selected_add_ons", "selectedAddOns") or []
+    if not raw_addons:
+        return Decimal("0.00")
+    if not isinstance(raw_addons, list):
+        raise PriceMismatchError(PRICE_CHANGED)
+
+    from app.models.listingAddOn import ListingAddOn
+
+    total = Decimal("0")
+    for entry in raw_addons:
+        if not isinstance(entry, dict):
+            raise PriceMismatchError(PRICE_CHANGED)
+        try:
+            addon_id = UUID(str(entry.get("id") or ""))
+        except (ValueError, TypeError):
+            raise PriceMismatchError(PRICE_CHANGED)
+
+        try:
+            with db.begin_nested():
+                addon = (
+                    db.query(ListingAddOn)
+                    .filter(
+                        ListingAddOn.id == addon_id,
+                        ListingAddOn.listing_id == listing_id,
+                        ListingAddOn.is_active.is_(True),
+                    )
+                    .first()
+                )
+        except OperationalError:
+            raise PaymentError(409, UNVERIFIABLE)
+
+        if addon is None:
+            raise PriceMismatchError(PRICE_CHANGED)
+
+        addon_currency = _enum_value(addon.base_currency)
+        if addon_currency and addon_currency != currency:
+            raise PaymentError(409, UNVERIFIABLE)
+
+        addon_price = _dec(addon.price)
+        if entry.get("price") is not None and not _close(_dec(entry.get("price")), addon_price):
+            raise PriceMismatchError(PRICE_CHANGED)
+
+        qty = max(1, int(_dec(entry.get("quantity") if entry.get("quantity") is not None else entry.get("qty") or 1)))
+        total += addon_price * qty
+
+    return _money(total)
+
+
+def _lookup_variant_child_price(listing: Listing, matched_variant: Any) -> Optional[Decimal]:
+    """Return numeric childPrice for the matched variant from activity/safari extra_details if defined."""
+    vname = (getattr(matched_variant, "name", None) or "").strip().lower()
+    if not vname:
+        return None
+
+    ltype = str(getattr(listing.listing_type, "value", listing.listing_type) or "").lower()
+    pkgs: list = []
+    try:
+        if ltype in ("experience", "activity"):
+            detail = getattr(listing, "activity_detail", None)
+            extra = getattr(detail, "extra_details", None) if detail else None
+            if isinstance(extra, dict):
+                pkgs = extra.get("packages") or []
+        elif ltype == "safari":
+            detail = getattr(listing, "safari_detail", None)
+            extra = getattr(detail, "extra_details", None) if detail else None
+            if isinstance(extra, dict):
+                pkgs = extra.get("jeepPackages") or extra.get("safariPackages") or []
+    except OperationalError:
+        return None
+
+    if not isinstance(pkgs, list):
+        return None
+
+    matched_pkg = next(
+        (
+            p
+            for p in pkgs
+            if isinstance(p, dict)
+            and p.get("name")
+            and (
+                str(p["name"]).strip().lower() == vname
+                or (ltype == "safari" and str(p["name"]).strip().lower() in vname)
+            )
+        ),
+        None,
+    )
+    if not matched_pkg:
+        return None
+
+    raw_child = matched_pkg.get("childPrice")
+    if raw_child is None:
+        raw_child = matched_pkg.get("child_price")
+    if raw_child is None or isinstance(raw_child, bool) or str(raw_child).strip() == "":
+        return None
+    try:
+        child_dec = Decimal(str(raw_child))
+        return child_dec if child_dec >= Decimal("0") else None
+    except Exception:
+        return None
+
+
 def _price_stay(db: Session, listing: Listing, item: dict, currency: str, nights: int) -> Decimal:
     stay = db.query(StayProperty).filter(StayProperty.listing_id == listing.id).first()
     variants_by_id = {
@@ -182,6 +297,7 @@ def _price_stay(db: Session, listing: Listing, item: dict, currency: str, nights
         for v in (listing.variants or [])
         if getattr(v, "is_active", True) is not False
     }
+    item_rate_plan = str(_get(item, "rate_plan", "ratePlan") or "standard").strip().lower()
 
     per_night = Decimal(0)
     for room in item.get("selected_rooms") or item.get("selectedRooms") or []:
@@ -198,7 +314,7 @@ def _price_stay(db: Session, listing: Listing, item: dict, currency: str, nights
         db_price: Optional[Decimal] = None
         db_currency: str = ""
 
-        # 1. Check StayRoomType directly
+        # 1. Check StayRoomType directly (apply active room discounts + rate plan)
         room_type = db.get(StayRoomType, room_id) if stay is not None else None
         if (
             room_type is not None
@@ -206,7 +322,14 @@ def _price_stay(db: Session, listing: Listing, item: dict, currency: str, nights
             and room_type.property_id == stay.id
             and room_type.base_price
         ):
-            db_price = _dec(room_type.base_price)
+            room_rate_plan = str(room.get("ratePlan") or room.get("rate_plan") or item_rate_plan).strip().lower()
+            effective_price, _, _ = compute_effective_stay_room_price(
+                room_type.base_price,
+                discounts=getattr(room_type, "discounts", None),
+                rate_plan=room_rate_plan,
+                policies=getattr(stay, "policies", None),
+            )
+            db_price = effective_price
             db_currency = _enum_value(room_type.currency)
 
         # 2. Fall back to ListingVariant (client sends variant.id when stay has synced variants)
@@ -353,7 +476,23 @@ def _price_variant_listing(listing: Listing, item: dict, currency: str) -> Decim
         or ""
     ).lower()
     if unit_val in FLAT_BOOKING_UNITS:
+        if unit_val == "per_vehicle":
+            jeep_count = max(1, int(_dec(_get(item, "jeep_count", "jeepCount") or 1)))
+            return _money(price * jeep_count)
         return _money(price)
+
+    child_count = max(0, int(_dec(_get(item, "child_count", "childCount") or 0)))
+    if child_count > 0:
+        child_price = _lookup_variant_child_price(listing, matched_variant)
+        if child_price is not None:
+            adult_raw = _get(item, "adult_count", "adultCount")
+            adult_count = (
+                max(0, int(_dec(adult_raw)))
+                if adult_raw is not None
+                else max(0, _travelers(item) - child_count)
+            )
+            return _money(price * adult_count + child_price * child_count)
+
     return _money(price * _travelers(item))
 
 
@@ -394,6 +533,9 @@ def price_cart(db: Session, cart_items: Any) -> PricedCart:
         else:
             nights, rooms, travelers = 1, [], _travelers(item)
             line_total = _price_variant_listing(listing, item, currency)
+
+        addons_total = _price_selected_addons(db, listing.id, item, currency)
+        line_total = _money(line_total + addons_total)
         subtotal += line_total
         lines.append(PricedLine(str(item.get("title") or listing.title or "Booking"), start, end, nights, rooms, travelers, line_total))
 
@@ -403,3 +545,30 @@ def price_cart(db: Session, cart_items: Any) -> PricedCart:
     subtotal = _money(subtotal)
     taxes = _money(subtotal * TAX_RATE)
     return PricedCart(amount=subtotal + taxes, currency=currencies.pop(), subtotal=subtotal, taxes=taxes, lines=lines)
+
+
+def price_cart_for_charge(db: Session, cart_items: Any) -> PricedCart:
+    """`price_cart`, converted to the currency guests are actually charged in (see `_to_charge_currency`)."""
+    return _to_charge_currency(price_cart(db, cart_items))
+
+
+def _to_charge_currency(cart: PricedCart) -> PricedCart:
+    """Convert a verified LKR cart to the configured charge currency (USD) once, for payment.
+
+    The total is converted as a whole and rounded once, so it equals the client's own
+    `round(total_lkr / rate)`; subtotal and taxes are derived so the three always add up.
+    """
+    from app.config.settings import settings
+
+    target = (settings.PAYMENT_CHARGE_CURRENCY or "").strip().upper()
+    rate = Decimal(int(settings.PAYMENT_LKR_PER_USD or 0))
+    if target != "USD" or cart.currency.upper() != "LKR" or rate <= 0:
+        return cart
+
+    amount = _money(cart.amount / rate)
+    subtotal = min(_money(cart.subtotal / rate), amount)
+    lines = [
+        PricedLine(l.title, l.start, l.end, l.nights, l.rooms, l.travelers, _money(l.total / rate))
+        for l in cart.lines
+    ]
+    return PricedCart(amount=amount, currency="USD", subtotal=subtotal, taxes=amount - subtotal, lines=lines)

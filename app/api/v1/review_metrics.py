@@ -1,10 +1,11 @@
 from typing import List
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_role
 from app.config.database import get_db
+from app.core.cache import cached_json_response, invalidate_namespaces, lazy_db_session
 from app.models.enum import UserRole
 from app.models.user import User
 from app.repositories.review_repo import ReviewMetricRepository
@@ -27,6 +28,7 @@ def create_review_metric(
     """Create a new review metric (admin only)."""
     try:
         metric = metric_repo.create(metric_data)
+        invalidate_namespaces("reviews", "listings")
         return metric
     except Exception as e:
         raise HTTPException(
@@ -36,10 +38,17 @@ def create_review_metric(
 
 
 @router.get("/listing/{listing_id}", response_model=List[ReviewMetricResponse])
-def get_review_metrics_by_listing(
-    listing_id: UUID,
-    metric_repo: ReviewMetricRepository = Depends(get_review_metric_repository)
-):
-    """Get all review metrics for a specific listing"""
-    metrics = metric_repo.get_by_listing(listing_id)
-    return metrics
+async def get_review_metrics_by_listing(listing_id: UUID, request: Request):
+    """Get all review metrics for a specific listing (zero-DB on cache HIT)."""
+    def _load() -> List[ReviewMetricResponse]:
+        with lazy_db_session(request) as db:
+            metrics = ReviewMetricRepository(db).get_by_listing(listing_id)
+            return [ReviewMetricResponse.model_validate(m) for m in metrics]
+
+    return await cached_json_response(
+        "reviews",
+        f"metrics:{listing_id}",
+        ttl_seconds=300.0,
+        loader=_load,
+        cache_control="public, max-age=60, stale-while-revalidate=120",
+    )

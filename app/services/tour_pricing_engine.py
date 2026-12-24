@@ -129,8 +129,7 @@ def _normalize_hotel_tiers(raw_hotel_tiers: Any) -> list[dict]:
         if not isinstance(ht, dict):
             continue
         enabled_raw = ht.get("enabled")
-        if enabled_raw is False:
-            continue
+        enabled = True if enabled_raw is None else bool(enabled_raw)
         tier_id = str(ht.get("id") or f"star-{idx + 1}").strip()
         if not tier_id or tier_id in seen_ids:
             continue
@@ -149,8 +148,6 @@ def _normalize_hotel_tiers(raw_hotel_tiers: Any) -> list[dict]:
         pax_tiers = _normalize_pax_tiers(
             ht.get("paxTiers") if ht.get("paxTiers") is not None else ht.get("pax_tiers")
         )
-        if not pax_tiers:
-            continue
         seen_ids.add(tier_id)
         out.append(
             {
@@ -158,7 +155,7 @@ def _normalize_hotel_tiers(raw_hotel_tiers: Any) -> list[dict]:
                 "stars": stars,
                 "name": name,
                 "description": description,
-                "enabled": True,
+                "enabled": enabled,
                 "singleSupplement": float(_money(single_supp)),
                 "tripleReduction": float(_money(triple_red)),
                 "paxTiers": pax_tiers,
@@ -196,11 +193,13 @@ def normalize_tour_pricing_config(raw: Any) -> Optional[dict]:
         _dec(raw.get("tripleReduction") if raw.get("tripleReduction") is not None else raw.get("triple_reduction")),
     )
 
+    enabled_hotel_tiers = [ht for ht in hotel_tiers if ht.get("enabled", True)]
     # Keep top-level mirrors synced with the first enabled hotel tier so legacy readers still get valid defaults.
-    if hotel_tiers and not tiers:
-        tiers = hotel_tiers[0]["paxTiers"]
-        single_supp = _dec(hotel_tiers[0]["singleSupplement"])
-        triple_red = _dec(hotel_tiers[0]["tripleReduction"])
+    if enabled_hotel_tiers:
+        first_enabled = enabled_hotel_tiers[0]
+        tiers = first_enabled["paxTiers"]
+        single_supp = _dec(first_enabled["singleSupplement"])
+        triple_red = _dec(first_enabled["tripleReduction"])
 
     allow_single = raw.get("allowSingle") if raw.get("allowSingle") is not None else raw.get("allow_single")
     allow_double = raw.get("allowDouble") if raw.get("allowDouble") is not None else raw.get("allow_double")
@@ -236,7 +235,12 @@ def validate_tour_pricing_config(raw: Any) -> dict:
 
     hotel_tiers = normalized.get("hotelTiers") or []
     if hotel_tiers:
-        for ht in hotel_tiers:
+        enabled_tiers = [ht for ht in hotel_tiers if ht.get("enabled", True)]
+        if not enabled_tiers:
+            raise ValueError("At least one hotel star tier must be enabled.")
+        for ht in enabled_tiers:
+            if not ht.get("paxTiers"):
+                raise ValueError(f"{ht['name']}: At least one valid pax pricing tier is required.")
             _validate_pax_tiers_no_overlap(ht["paxTiers"], context_prefix=ht["name"])
     else:
         _validate_pax_tiers_no_overlap(normalized["paxTiers"])
@@ -254,13 +258,16 @@ def resolve_active_hotel_tier(config: dict, hotel_tier_id: Optional[str] = None)
     hotel_tiers = config.get("hotelTiers") or []
     if not hotel_tiers or not config.get("hasAccommodation", True):
         return None
+    enabled_tiers = [ht for ht in hotel_tiers if ht.get("enabled", True)]
     if hotel_tier_id:
         key = str(hotel_tier_id).strip().lower()
-        for ht in hotel_tiers:
+        for ht in enabled_tiers:
             if ht["id"].lower() == key or ht["name"].lower() == key or f"{ht['stars']}_star" == key:
                 return ht
         raise ValueError(f"Selected hotel category '{hotel_tier_id}' is not available for this tour.")
-    return hotel_tiers[0]
+    if not enabled_tiers:
+        raise ValueError("No enabled hotel categories are available for this tour.")
+    return enabled_tiers[0]
 
 
 def find_matching_tier(tiers: list[dict], pax: int) -> Optional[dict]:

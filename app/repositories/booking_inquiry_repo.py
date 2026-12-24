@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
-from sqlalchemy import and_, func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.models.bookingInquiry import BookingInquiry
@@ -204,6 +204,18 @@ class BookingInquiryRepository:
 
         if search_params.email:
             filters.append(BookingInquiry.email.ilike(f"%{search_params.email}%"))
+
+        if search_params.search and search_params.search.strip():
+            term = f"%{search_params.search.strip()}%"
+            filters.append(
+                or_(
+                    BookingInquiry.reference.ilike(term),
+                    BookingInquiry.email.ilike(term),
+                    BookingInquiry.first_name.ilike(term),
+                    BookingInquiry.last_name.ilike(term),
+                    BookingInquiry.phone.ilike(term),
+                )
+            )
 
         if search_params.status:
             filters.append(BookingInquiry.status == search_params.status)

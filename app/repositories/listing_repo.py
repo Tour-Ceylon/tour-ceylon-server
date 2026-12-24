@@ -167,28 +167,76 @@ class ListingRepository:
         if search_params.is_active is not None:
             filters.append(Listing.is_active == search_params.is_active)
 
-        # Guest count filter (Adults + Children)
+        # Guest & room count filter (Adults + Children + multi-room stays)
         total_guests = (search_params.adults or 0) + (search_params.children or 0)
-        if total_guests > 0:
-            if not joined_variants:
-                query = query.join(Listing.variants)
-                joined_variants = True
-            filters.append(
-                or_(
-                    ListingVariant.capacity_max.is_(None),
-                    ListingVariant.capacity_max >= total_guests,
-                )
-            )
+        requested_rooms = max(1, search_params.rooms or 1)
+        has_start_date = search_params.start_date is not None
 
-        # Date range availability filter (Stay property room inventory only; Safaris/Experiences use variant calendars)
+        if total_guests > 0 or requested_rooms > 1:
+            if has_start_date or requested_rooms > 1:
+                # For HOTEL listings with dates, date availability filter below enforces both
+                # contiguous rooms and multi-room guest capacity. Without dates and rooms > 1,
+                # enforce multi-room capacity across active StayProperty room units.
+                if not has_start_date and search_params.listing_type in (None, ListingType.HOTEL):
+                    from app.services.stay_inventory_service import StayInventoryService
+
+                    cap_ids = StayInventoryService(self.db).get_capacity_matching_stay_property_ids(
+                        rooms=requested_rooms,
+                        total_guests=total_guests if total_guests > 0 else None,
+                    )
+                    filters.append(
+                        or_(
+                            Listing.listing_type != ListingType.HOTEL,
+                            Listing.id.in_(list(cap_ids)),
+                        )
+                    )
+                if total_guests > 0 and search_params.listing_type != ListingType.HOTEL:
+                    filters.append(
+                        or_(
+                            Listing.listing_type == ListingType.HOTEL,
+                            and_(
+                                Listing.listing_type == ListingType.SAFARI,
+                                Listing.variants.any(
+                                    and_(
+                                        ListingVariant.is_active.isnot(False),
+                                        ListingVariant.booking_unit == BookingUnit.PER_VEHICLE,
+                                    )
+                                ),
+                            ),
+                            Listing.variants.any(
+                                or_(
+                                    ListingVariant.capacity_max.is_(None),
+                                    ListingVariant.capacity_max >= total_guests,
+                                )
+                            ),
+                        )
+                    )
+            else:
+                if not joined_variants:
+                    query = query.join(Listing.variants)
+                    joined_variants = True
+                filters.append(
+                    or_(
+                        and_(
+                            Listing.listing_type == ListingType.SAFARI,
+                            ListingVariant.is_active.isnot(False),
+                            ListingVariant.booking_unit == BookingUnit.PER_VEHICLE,
+                        ),
+                        ListingVariant.capacity_max.is_(None),
+                        ListingVariant.capacity_max >= total_guests,
+                    )
+                )
+
+        # Date range availability filter (Stay property room inventory + Safari whole-listing blocks)
         if search_params.start_date:
+            s_date = None
+            e_date = None
             try:
                 from datetime import datetime, date, timedelta
-                from app.models.enum import ListingType
                 s_val = search_params.start_date
                 e_val = search_params.end_date
                 s_date = s_val.date() if isinstance(s_val, datetime) else s_val if isinstance(s_val, date) else datetime.fromisoformat(str(s_val).replace("Z", "+00:00")).date()
-                
+
                 if e_val:
                     e_date = e_val.date() if isinstance(e_val, datetime) else e_val if isinstance(e_val, date) else datetime.fromisoformat(str(e_val).replace("Z", "+00:00")).date()
                 else:
@@ -196,18 +244,59 @@ class ListingRepository:
 
                 if e_date <= s_date:
                     e_date = s_date + timedelta(days=1)
-
-                from app.services.stay_inventory_service import StayInventoryService
-                inventory_service = StayInventoryService(self.db)
-                avail_ids = inventory_service.get_available_stay_property_ids(s_date, e_date)
-                filters.append(
-                    or_(
-                        Listing.listing_type != ListingType.HOTEL,
-                        Listing.id.in_(list(avail_ids)),
-                    )
-                )
             except Exception as exc:
-                print("Error filtering stay search availability by date range:", exc)
+                print("Error parsing search date range:", exc)
+
+            if s_date is not None and e_date is not None:
+                if search_params.listing_type in (None, ListingType.HOTEL):
+                    try:
+                        from app.services.stay_inventory_service import StayInventoryService
+                        inventory_service = StayInventoryService(self.db)
+                        avail_ids = inventory_service.get_available_stay_property_ids(
+                            s_date,
+                            e_date,
+                            rooms=requested_rooms,
+                            total_guests=total_guests if total_guests > 0 else None,
+                        )
+                        filters.append(
+                            or_(
+                                Listing.listing_type != ListingType.HOTEL,
+                                Listing.id.in_(list(avail_ids)),
+                            )
+                        )
+                    except Exception as exc:
+                        print("Error filtering stay search availability by date range:", exc)
+
+                if search_params.listing_type in (None, ListingType.SAFARI):
+                    try:
+                        from app.models.listingBlock import ListingBlock
+
+                        blocked_safari_ids = [
+                            lid
+                            for (lid,) in (
+                                self.db.query(ListingBlock.listing_id)
+                                .filter(
+                                    ListingBlock.variant_id.is_(None),
+                                    or_(
+                                        ListingBlock.time_slot.is_(None),
+                                        ListingBlock.time_slot == "",
+                                    ),
+                                    ListingBlock.start_date <= s_date,
+                                    ListingBlock.end_date >= s_date,
+                                )
+                                .distinct()
+                                .all()
+                            )
+                        ]
+                        if blocked_safari_ids:
+                            filters.append(
+                                or_(
+                                    Listing.listing_type != ListingType.SAFARI,
+                                    ~Listing.id.in_(blocked_safari_ids),
+                                )
+                            )
+                    except Exception as exc:
+                        print("Error filtering safari search availability by date range:", exc)
 
         if filters:
             query = query.filter(and_(*filters))
@@ -429,37 +518,135 @@ class ListingRepository:
     def _sync_media(self, listing: Listing, media_payload: list[dict] | None) -> None:
         return
 
+    def _is_variant_referenced(self, variant_id: UUID) -> bool:
+        from sqlalchemy.exc import OperationalError
+        from app.models.availabilityCalendar import AvailabilityCalendar
+        from app.models.bookingItem import BookingItem
+        from app.models.listingBlock import ListingBlock
+
+        for model_cls, col in (
+            (BookingItem, BookingItem.variant_id),
+            (ListingBlock, ListingBlock.variant_id),
+            (AvailabilityCalendar, AvailabilityCalendar.variant_id),
+        ):
+            try:
+                with self.db.begin_nested():
+                    if self.db.query(model_cls.id).filter(col == variant_id).first() is not None:
+                        return True
+            except OperationalError:
+                continue
+        return False
+
     def _replace_variants(self, listing: Listing, variants_payload: list[dict] | None) -> None:
         if variants_payload is None:
             return
 
-        for existing_variant in list(listing.variants or []):
-            self.db.delete(existing_variant)
-        self.db.flush()
+        existing_variants = list(listing.variants or [])
+        existing_by_id = {v.id: v for v in existing_variants if getattr(v, "id", None) is not None}
+        existing_by_name = {
+            (v.name or "").strip().lower(): v
+            for v in existing_variants
+            if (v.name or "").strip()
+        }
+
+        matched_ids: set[UUID] = set()
+        resolved_pairs: list[tuple[dict, ListingVariant | None]] = []
 
         for variant_payload in variants_payload:
-            pricing_payload = variant_payload["pricing"]
-            variant = ListingVariant(
-                listing_id=listing.id,
-                name=variant_payload["name"],
-                booking_unit=variant_payload["booking_unit"],
-                capacity_min=variant_payload.get("capacity_min"),
-                capacity_max=variant_payload.get("capacity_max"),
-                is_default=variant_payload.get("is_default", False),
-            )
-            self.db.add(variant)
-            self.db.flush()
+            matched: ListingVariant | None = None
+            raw_id = variant_payload.get("id")
+            if raw_id is not None:
+                try:
+                    vid = raw_id if isinstance(raw_id, UUID) else UUID(str(raw_id))
+                    candidate = existing_by_id.get(vid)
+                    if candidate is not None and candidate.id not in matched_ids:
+                        matched = candidate
+                except (ValueError, TypeError):
+                    pass
 
-            variant.pricing_rules.append(
-                PricingRule(
-                    amount=pricing_payload["amount"],
-                    currency=pricing_payload["currency"],
-                    priority=pricing_payload["priority"],
-                    pricing_rule_type=PricingRuleType.FIXED,
-                    min_guest=variant_payload.get("capacity_min") or 1,
-                    max_guest=variant_payload.get("capacity_max") or 999999,
+            if matched is None:
+                name_key = (variant_payload.get("name") or "").strip().lower()
+                if name_key:
+                    candidate = existing_by_name.get(name_key)
+                    if candidate is not None and candidate.id not in matched_ids:
+                        matched = candidate
+
+            if matched is not None:
+                matched_ids.add(matched.id)
+            resolved_pairs.append((variant_payload, matched))
+
+        # Handle removed variants first: soft-deactivate if referenced, hard-delete only if unreferenced.
+        for existing_variant in existing_variants:
+            if existing_variant.id in matched_ids:
+                continue
+            if self._is_variant_referenced(existing_variant.id):
+                existing_variant.is_active = False
+                existing_variant.is_default = False
+            else:
+                self.db.delete(existing_variant)
+        self.db.flush()
+
+        for variant_payload, matched_variant in resolved_pairs:
+            pricing_payload = variant_payload["pricing"]
+            if matched_variant is not None:
+                matched_variant.name = variant_payload["name"]
+                if hasattr(matched_variant, "description") and "description" in variant_payload:
+                    matched_variant.description = variant_payload.get("description")
+                matched_variant.booking_unit = variant_payload["booking_unit"]
+                matched_variant.capacity_min = variant_payload.get("capacity_min")
+                matched_variant.capacity_max = variant_payload.get("capacity_max")
+                matched_variant.is_default = variant_payload.get("is_default", False)
+                matched_variant.is_active = True
+
+                existing_rules = sorted(
+                    list(matched_variant.pricing_rules or []),
+                    key=lambda rule: (rule.priority, rule.created_at, rule.id),
                 )
-            )
+                if existing_rules:
+                    rule = existing_rules[0]
+                    rule.amount = pricing_payload["amount"]
+                    rule.currency = pricing_payload["currency"]
+                    rule.priority = pricing_payload["priority"]
+                    rule.pricing_rule_type = PricingRuleType.FIXED
+                    rule.min_guest = variant_payload.get("capacity_min") or 1
+                    rule.max_guest = variant_payload.get("capacity_max") or 999999
+                else:
+                    matched_variant.pricing_rules.append(
+                        PricingRule(
+                            amount=pricing_payload["amount"],
+                            currency=pricing_payload["currency"],
+                            priority=pricing_payload["priority"],
+                            pricing_rule_type=PricingRuleType.FIXED,
+                            min_guest=variant_payload.get("capacity_min") or 1,
+                            max_guest=variant_payload.get("capacity_max") or 999999,
+                        )
+                    )
+            else:
+                variant = ListingVariant(
+                    listing_id=listing.id,
+                    name=variant_payload["name"],
+                    booking_unit=variant_payload["booking_unit"],
+                    capacity_min=variant_payload.get("capacity_min"),
+                    capacity_max=variant_payload.get("capacity_max"),
+                    is_default=variant_payload.get("is_default", False),
+                    is_active=True,
+                )
+                if hasattr(variant, "description") and "description" in variant_payload:
+                    variant.description = variant_payload.get("description")
+                self.db.add(variant)
+                self.db.flush()
+
+                variant.pricing_rules.append(
+                    PricingRule(
+                        amount=pricing_payload["amount"],
+                        currency=pricing_payload["currency"],
+                        priority=pricing_payload["priority"],
+                        pricing_rule_type=PricingRuleType.FIXED,
+                        min_guest=variant_payload.get("capacity_min") or 1,
+                        max_guest=variant_payload.get("capacity_max") or 999999,
+                    )
+                )
+        self.db.flush()
 
     def _validate_variant_payload(self, listing_type: ListingType, variants_payload: list[dict] | None) -> None:
         if listing_type != ListingType.HOTEL or variants_payload is None:

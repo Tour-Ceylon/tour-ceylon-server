@@ -133,6 +133,9 @@ class MediaService:
 
         try:
             was_cover = media.is_primary or getattr(owner, "cover_media_id", None) == media.id
+            if owner_type == MediaOwnerType.LISTING and getattr(owner, "cover_media_id", None) == media.id:
+                # listings.cover_media_id has a foreign key to this row: release it first or the DELETE is refused.
+                self._update_owner_cover(owner_type, owner, None)
             self.media_repo.delete_media(media)
             if was_cover:
                 next_cover = self.media_repo.get_next_cover_candidate(owner_type, owner_id, exclude_media_id=media_id)

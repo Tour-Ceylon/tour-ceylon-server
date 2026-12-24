@@ -31,22 +31,25 @@ class PaymentOffer:
     lines: List[pricing.PricedLine]
 
 
-def build_inquiry_offer(db: Session, inquiry: BookingInquiry) -> Optional[PaymentOffer]:
-    """A pay link for an approved stay request, or None when there is nothing to pay online.
-
-    None means: payments are off, the request is not approved or already paid, it has no stay
-    in it, or the server cannot verify the price.
+def build_inquiry_offer(
+    db: Session,
+    inquiry: BookingInquiry,
+    *,
+    require_stay: bool = True,
+) -> Optional[PaymentOffer]:
+    """A pay link for an approved booking request (Stays, Tours, Safaris, Experiences),
+    or None when there is nothing to pay online.
     """
     if not (settings.PAYMENT_PROVIDER or "").strip():
         return None
     if inquiry.status not in APPROVED:
         return None
-    if not pricing.contains_stay(db, inquiry.cart_items):
+    if require_stay and not pricing.contains_stay(db, inquiry.cart_items):
         return None
     if PaymentRepository(db).has_succeeded_for_target(TargetType.BOOKING_INQUIRY.value, inquiry.id):
         return None
     try:
-        priced = pricing.price_cart(db, inquiry.cart_items)
+        priced = pricing.price_cart_for_charge(db, inquiry.cart_items)
     except PaymentError:
         return None
 

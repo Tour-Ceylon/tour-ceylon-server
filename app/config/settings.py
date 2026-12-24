@@ -76,6 +76,11 @@ class Settings(BaseSettings):
 
     # Online payment module (app/payments). Empty PAYMENT_PROVIDER disables it.
     PAYMENT_PROVIDER: str = ""  # payhere
+    # Currency guests are charged in. Listings are priced in LKR; when this is USD the server converts
+    # the verified LKR cart total once, at the payment boundary, using PAYMENT_LKR_PER_USD (the same fixed
+    # rate the site displays). Set to LKR to charge exactly what the listings are priced in.
+    PAYMENT_CHARGE_CURRENCY: str = "USD"
+    PAYMENT_LKR_PER_USD: int = 320
     PAYHERE_MODE: str = "sandbox"  # sandbox | live
     PAYHERE_MERCHANT_ID: Optional[str] = None
     PAYHERE_MERCHANT_SECRET: Optional[str] = None

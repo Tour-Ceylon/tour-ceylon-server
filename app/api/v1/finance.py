@@ -2,23 +2,24 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import csv
+from datetime import datetime
 from decimal import Decimal
 import hashlib
+import io
+import os
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db, require_role
 from app.config.settings import settings
-from app.integrations.cloudinary import (
-    CloudinaryIntegrationError,
-    build_finance_slip_folder,
-    upload_document,
-)
+from app.integrations import storage
 from app.models.bookingInquiry import BookingInquiry
 from app.models.enum import UserRole
 from app.models.listing import Listing
@@ -86,6 +87,36 @@ class AdminReviewSettlementBody(BaseModel):
     notes: Optional[str] = Field(default=None, max_length=1000)
 
 
+class AdminCancelPayoutBody(BaseModel):
+    reason: Optional[str] = Field(default="Cancelled by admin", max_length=400)
+
+
+class AdminLedgerAdjustmentBody(BaseModel):
+    vendor_id: UUID
+    currency: str = Field(default="LKR", min_length=3, max_length=3)
+    amount: Decimal
+    reason: str = Field(..., min_length=3, max_length=240)
+    booking_reference: Optional[str] = Field(default=None, max_length=64)
+
+
+def _company_bank_account_info() -> Optional[Dict[str, str]]:
+    """Company bank account details shown to vendors when submitting commission bank deposits.
+    Returns None unless COMPANY_BANK_ACCOUNT_NUMBER is explicitly configured in the environment
+    so placeholder bank numbers are never displayed in production.
+    """
+    account_number = (os.getenv("COMPANY_BANK_ACCOUNT_NUMBER") or "").strip()
+    bank_name = (os.getenv("COMPANY_BANK_NAME") or "").strip()
+    if not account_number or not bank_name:
+        return None
+    return {
+        "bank_name": bank_name,
+        "branch_name": (os.getenv("COMPANY_BANK_BRANCH") or "").strip(),
+        "account_holder_name": (os.getenv("COMPANY_BANK_ACCOUNT_NAME") or "Travel Ready Tours (Pvt) Ltd").strip(),
+        "account_number": account_number,
+        "swift_code": (os.getenv("COMPANY_BANK_SWIFT") or "").strip(),
+    }
+
+
 _ALLOWED_SLIP_CONTENT_TYPES = {
     "image/jpeg",
     "image/jpg",
@@ -94,6 +125,29 @@ _ALLOWED_SLIP_CONTENT_TYPES = {
     "application/pdf",
 }
 _MAX_SLIP_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+_SLIP_EXTENSIONS = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "application/pdf": "pdf",
+}
+
+
+def _store_slip(file: UploadFile, file_bytes: bytes, direction: str, vendor_id: UUID, error_label: str) -> dict:
+    """Upload a validated slip to R2 and return its public URL plus the folder (key prefix) it lives in."""
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    key = storage.build_finance_slip_key(direction, vendor_id, _SLIP_EXTENSIONS.get(content_type, "bin"))
+    try:
+        stored = storage.put(file_bytes, key, content_type)
+    except storage.StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not upload {error_label} right now: {exc}",
+        ) from exc
+    return {"url": stored.url, "key": stored.key, "folder": stored.key.rsplit("/", 1)[0]}
 
 
 def _validate_and_hash_slip_upload(upload: UploadFile) -> tuple[bytes, str, str]:
@@ -159,10 +213,12 @@ _PAYMENT_TYPE_LABELS = {
     "online_earning": "Online Payment",
     "refund_reversal": "Online Refund",
     "online_refund_reversal": "Online Refund",
+    "chargeback_reversal": "Chargeback Reversal",
     "onsite_commission_due": "Pay at Property",
     "payout_debit": "Bank Payout",
     "commission_settlement_payhere": "Commission Settlement",
     "commission_settlement_bank": "Commission Settlement",
+    "manual_adjustment": "Manual Adjustment",
 }
 
 
@@ -296,7 +352,7 @@ def _resolve_vendor_ledger_context(
         }
 
         # Aggregate per-listing revenue & payout breakdown for booking ledger rows
-        if row.entry_type in ("online_earning", "refund_reversal", "online_refund_reversal", "onsite_commission_due") and listing_title:
+        if row.entry_type in ("online_earning", "refund_reversal", "online_refund_reversal", "chargeback_reversal", "onsite_commission_due") and listing_title:
             cur = (row.currency or "LKR").upper()
             key = (listing_id_str or listing_title, cur)
             b = buckets.get(key)
@@ -331,7 +387,7 @@ def _resolve_vendor_ledger_context(
                     b["pending_escrow"] += amt
                 else:
                     b["available_amount"] += amt
-            elif row.entry_type in ("refund_reversal", "online_refund_reversal"):
+            elif row.entry_type in ("refund_reversal", "online_refund_reversal", "chargeback_reversal"):
                 b["gross_total"] -= gross
                 b["net_earning"] += amt  # negative
                 if avail_ts > now:
@@ -512,6 +568,7 @@ def get_vendor_finance_summary(
     )
     return {
         "commission_rate_percent": float(finance_svc.get_platform_fee_percent(db)),
+        "company_bank_account": _company_bank_account_info(),
         "viewing_vendor": {
             "id": str(target_user.id),
             "name": getattr(target_user, "full_name", None) or target_user.email,
@@ -556,7 +613,7 @@ def _is_allowed_portal_url(url: Optional[str]) -> bool:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False
     host = (parsed.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1"):
+    if host in ("localhost", "127.0.0.1") and settings.ENV != "production":
         return True
     allowed_origins = [
         str(settings.ADMIN_APP_URL),
@@ -594,9 +651,31 @@ def start_payhere_commission_settlement(
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
     """Create a PayHere instant-checkout session so a vendor can pay owed commission online."""
-    settlement = finance_svc.create_payhere_commission_settlement(
-        db, current_user, currency=body.currency, amount=body.amount
-    )
+    from app.payments.repository import PaymentRepository
+
+    clean_key = (idempotency_key or "").strip()[:128] or None
+    settlement = None
+    if clean_key:
+        existing_payment = PaymentRepository(db).get_by_idempotency_key(clean_key)
+        if existing_payment is not None:
+            if existing_payment.target_type != TargetType.VENDOR_SETTLEMENT.value:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency-Key was already used for a different payment.",
+                )
+            existing_settlement = db.get(VendorCommissionSettlement, existing_payment.target_id)
+            if existing_settlement is None or existing_settlement.vendor_id != current_user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency-Key belongs to another settlement.",
+                )
+            settlement = existing_settlement
+
+    if settlement is None:
+        settlement = finance_svc.create_payhere_commission_settlement(
+            db, current_user, currency=body.currency, amount=body.amount
+        )
+
     return_url, cancel_url = _resolve_portal_settlement_urls(
         request,
         settlement.reference,
@@ -612,7 +691,7 @@ def start_payhere_commission_settlement(
             booking_reference=settlement.reference,
             customer_email=current_user.email,
             expected_amount=settlement.amount,
-            idempotency_key=idempotency_key,
+            idempotency_key=clean_key,
             return_url=return_url,
             cancel_url=cancel_url,
         )
@@ -641,7 +720,7 @@ def upload_incoming_commission_slip(
 ):
     """Upload an INCOMING bank deposit slip (vendor -> Travel Ready Tours commission payment).
 
-    Stored cleanly under `{CLOUDINARY_FOLDER}/finance-slips/incoming/{YYYY-MM}/{vendor_id}`
+    Stored in R2 under `{STORAGE_KEY_PREFIX}/finance-slips/incoming/{YYYY-MM}/{vendor_id}/`
     and checked via SHA-256 fingerprint to prevent reusing an old bank slip.
     """
     file_bytes, sha256_hex, filename = _validate_and_hash_slip_upload(file)
@@ -660,20 +739,14 @@ def upload_incoming_commission_slip(
             detail=f"This bank slip image/PDF was already submitted under {dup_file.reference}. Please upload the slip for your new transfer.",
         )
 
-    folder = build_finance_slip_folder("incoming", current_user.id)
-    try:
-        uploaded = upload_document(file_bytes, folder=folder)
-    except CloudinaryIntegrationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Could not upload bank slip right now: {exc}",
-        ) from exc
+    uploaded = _store_slip(file, file_bytes, "incoming", current_user.id, "bank slip")
 
     return {
-        "receipt_url": uploaded["secure_url"],
+        "receipt_url": uploaded["url"],
         "receipt_sha256": sha256_hex,
         "filename": filename,
-        "folder": folder,
+        "folder": uploaded["folder"],
+        "key": uploaded["key"],
         "direction": "incoming",
     }
 
@@ -744,27 +817,34 @@ def upload_outgoing_payout_slip(
 ):
     """Upload an OUTGOING CEFT payout slip (Travel Ready Tours -> vendor bank transfer).
 
-    Stored separately under `{CLOUDINARY_FOLDER}/finance-slips/outgoing/{YYYY-MM}/{vendor_id}`.
+    Stored separately in R2 under `{STORAGE_KEY_PREFIX}/finance-slips/outgoing/{YYYY-MM}/{vendor_id}/`.
     """
     vendor = db.get(User, vendor_id)
     if vendor is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vendor not found.")
 
     file_bytes, sha256_hex, filename = _validate_and_hash_slip_upload(file)
-    folder = build_finance_slip_folder("outgoing", vendor_id)
-    try:
-        uploaded = upload_document(file_bytes, folder=folder)
-    except CloudinaryIntegrationError as exc:
+    dup_file = (
+        db.query(VendorPayout)
+        .filter(
+            VendorPayout.receipt_sha256 == sha256_hex,
+            VendorPayout.status == "paid",
+        )
+        .first()
+    )
+    if dup_file is not None:
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Could not upload payout slip right now: {exc}",
-        ) from exc
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This exact payout slip file was already recorded on payout {dup_file.reference}.",
+        )
+    uploaded = _store_slip(file, file_bytes, "outgoing", vendor_id, "payout slip")
 
     return {
-        "receipt_url": uploaded["secure_url"],
+        "receipt_url": uploaded["url"],
         "receipt_sha256": sha256_hex,
         "filename": filename,
-        "folder": folder,
+        "folder": uploaded["folder"],
+        "key": uploaded["key"],
         "direction": "outgoing",
     }
 
@@ -787,6 +867,156 @@ def mark_admin_payout_paid(
     )
     vendor = db.get(User, payout.vendor_id)
     return {"payout": _serialize_payout(payout, vendor)}
+
+
+@router.patch("/admin/payouts/{payout_id}/cancel")
+def cancel_admin_payout(
+    payout_id: UUID,
+    body: AdminCancelPayoutBody,
+    admin_user: User = Depends(require_role([UserRole.ADMIN])),
+    db: Session = Depends(get_db),
+):
+    """Cancel a pending/processing payout and unlock the vendor's available balance."""
+    payout = finance_svc.cancel_admin_payout(db, payout_id, admin_user, reason=body.reason)
+    vendor = db.get(User, payout.vendor_id)
+    return {"payout": _serialize_payout(payout, vendor)}
+
+
+@router.post("/admin/ledger/adjustments", status_code=status.HTTP_201_CREATED)
+def create_admin_ledger_adjustment(
+    body: AdminLedgerAdjustmentBody,
+    admin_user: User = Depends(require_role([UserRole.ADMIN])),
+    db: Session = Depends(get_db),
+):
+    """Post an audited manual credit (+) or debit (-) ledger adjustment for a vendor."""
+    entry = finance_svc.create_manual_ledger_adjustment(
+        db,
+        vendor_id=body.vendor_id,
+        currency=body.currency,
+        amount=body.amount,
+        reason=body.reason,
+        admin_user=admin_user,
+        booking_reference=body.booking_reference,
+    )
+    return {"entry": _serialize_ledger_entry(entry)}
+
+
+@router.get("/admin/export/ledger.csv", dependencies=[Depends(require_role([UserRole.ADMIN]))])
+def export_admin_ledger_csv(
+    vendor_id: Optional[UUID] = Query(default=None),
+    currency: Optional[str] = Query(default=None),
+    date_from: Optional[datetime] = Query(default=None),
+    date_to: Optional[datetime] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """Export platform vendor ledger entries as CSV for accounting & tax reconciliation."""
+    q = db.query(VendorLedgerEntry)
+    if vendor_id is not None:
+        q = q.filter(VendorLedgerEntry.vendor_id == vendor_id)
+    if currency:
+        q = q.filter(VendorLedgerEntry.currency == currency.strip().upper())
+    if date_from is not None:
+        q = q.filter(VendorLedgerEntry.created_at >= date_from)
+    if date_to is not None:
+        q = q.filter(VendorLedgerEntry.created_at <= date_to)
+    rows = q.order_by(VendorLedgerEntry.created_at.desc()).limit(10000).all()
+    vids = {r.vendor_id for r in rows}
+    umap = {u.id: u for u in db.query(User).filter(User.id.in_(vids)).all()} if vids else {}
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "created_at",
+        "vendor_id",
+        "vendor_name",
+        "vendor_email",
+        "booking_reference",
+        "entry_type",
+        "currency",
+        "gross_amount",
+        "commission_rate",
+        "net_amount",
+        "available_at",
+        "description",
+    ])
+    for r in rows:
+        u = umap.get(r.vendor_id)
+        writer.writerow([
+            r.created_at.isoformat() if r.created_at else "",
+            str(r.vendor_id),
+            (getattr(u, "full_name", None) or "") if u else "",
+            (getattr(u, "email", None) or "") if u else "",
+            r.booking_reference or "",
+            r.entry_type,
+            r.currency,
+            f"{r.gross_amount:.2f}" if r.gross_amount is not None else "",
+            f"{r.commission_rate:.2f}" if r.commission_rate is not None else "",
+            f"{r.amount:.2f}",
+            r.available_at.isoformat() if r.available_at else "",
+            r.description or "",
+        ])
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=tour-ceylon-ledger.csv"},
+    )
+
+
+@router.get("/admin/payouts/export-ceft.csv", dependencies=[Depends(require_role([UserRole.ADMIN]))])
+def export_admin_ceft_payouts_csv(
+    status_filter: str = Query(default="pending"),
+    db: Session = Depends(get_db),
+):
+    """Export pending/selected vendor payouts in Sri Lankan CEFT bank-batch CSV format."""
+    q = db.query(VendorPayout)
+    if status_filter and status_filter != "all":
+        q = q.filter(VendorPayout.status == status_filter)
+    payouts = q.order_by(VendorPayout.created_at.asc()).limit(1000).all()
+    vids = {p.vendor_id for p in payouts}
+    umap = {u.id: u for u in db.query(User).filter(User.id.in_(vids)).all()} if vids else {}
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "payout_reference",
+        "status",
+        "vendor_name",
+        "vendor_email",
+        "currency",
+        "amount",
+        "beneficiary_name",
+        "bank_name",
+        "branch_name",
+        "account_number",
+        "swift_code",
+        "bank_reference",
+        "created_at",
+    ])
+    for p in payouts:
+        u = umap.get(p.vendor_id)
+        snap = p.bank_snapshot if isinstance(p.bank_snapshot, dict) else {}
+        writer.writerow([
+            p.reference,
+            p.status,
+            (getattr(u, "full_name", None) or "") if u else "",
+            (getattr(u, "email", None) or "") if u else "",
+            p.currency,
+            f"{p.amount:.2f}",
+            snap.get("account_holder_name", ""),
+            snap.get("bank_name", ""),
+            snap.get("branch_name", ""),
+            snap.get("account_number", ""),
+            snap.get("swift_code", ""),
+            p.bank_reference or "",
+            p.created_at.isoformat() if p.created_at else "",
+        ])
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=tour-ceylon-ceft-payouts.csv"},
+    )
 
 
 @router.get("/admin/settlements", dependencies=[Depends(require_role([UserRole.ADMIN]))])

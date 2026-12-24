@@ -1,12 +1,13 @@
 from datetime import date
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Request, status, BackgroundTasks
 from sqlalchemy.orm import Session
 from typing import List
 
 from app.api.deps import get_current_user
 from app.config.database import get_db
+from app.core.cache import cached_json_response, lazy_db_session
 from app.models.user import User
 from app.core.logging import logger
 from app.services.transport_service import TransportService
@@ -52,25 +53,41 @@ def send_transport_customer_confirmation_email(booking: TransportBookingDetailRe
 
 
 @router.get("/categories", response_model=List[VehicleCategoryResponse])
-def list_active_vehicle_categories(
-    service: TransportService = Depends(get_transport_service)
-):
-    """
-    Get all active vehicle categories for transport.
-    """
-    return service.list_active_categories()
+async def list_active_vehicle_categories(request: Request):
+    """Get all active vehicle categories for transport (zero-DB on cache HIT)."""
+    def _load() -> List[VehicleCategoryResponse]:
+        with lazy_db_session(request) as db:
+            rows = TransportService(db).list_active_categories()
+            return [VehicleCategoryResponse.model_validate(r) for r in rows]
+
+    return await cached_json_response(
+        "transport",
+        "categories:active",
+        ttl_seconds=600.0,
+        loader=_load,
+        cache_control="public, max-age=120, stale-while-revalidate=300",
+    )
+
 
 @router.get("/locations/search", response_model=List[TransportLocationSuggestion])
-async def search_transport_locations(
-    q: str,
-    service: TransportService = Depends(get_transport_service)
-):
-    """
-    Search live Sri Lanka pickup/dropoff locations through Geoapify.
-    """
-    if len(q.strip()) < 2:
+async def search_transport_locations(q: str, request: Request):
+    """Search Sri Lanka pickup/dropoff locations via Geoapify (cached per normalized query)."""
+    clean_q = (q or "").strip()
+    if len(clean_q) < 2:
         return []
-    return await service.search_locations(q)
+
+    async def _load() -> List[TransportLocationSuggestion]:
+        with lazy_db_session(request) as db:
+            return await TransportService(db).search_locations(clean_q)
+
+    return await cached_json_response(
+        "transport_geo",
+        f"q:{clean_q.lower()}",
+        ttl_seconds=1800.0,
+        loader=_load,
+        cache_control="public, max-age=300",
+        is_async_loader=True,
+    )
 
 @router.post("/quote", response_model=TransportEstimateResponse)
 async def get_transport_quote(

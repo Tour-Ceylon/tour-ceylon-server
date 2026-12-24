@@ -60,20 +60,70 @@ def get_platform_fee_percent(db: Session) -> Decimal:
     return DEFAULT_COMMISSION_PERCENT
 
 
+def _to_settlement_lkr(amount: Decimal, currency: str) -> tuple[Decimal, str, Optional[str]]:
+    """Convert USD online amounts into LKR at the configured FX rate so all vendor balances
+    (Online earnings + Pay-at-Property commissions) settle in a single LKR ledger and auto-offset.
+    """
+    cur = (currency or "LKR").strip().upper()
+    amt = _money(amount)
+    if cur == "LKR":
+        return amt, "LKR", None
+    if cur == "USD":
+        from app.config.settings import settings
+
+        rate = Decimal(int(getattr(settings, "PAYMENT_LKR_PER_USD", 320) or 320))
+        if rate > 0:
+            return _money(amt * rate), "LKR", f"settled in LKR @ {int(rate)} from USD {amt:.2f}"
+    return amt, cur, None
+
+
+def _extract_pre_tax_amount(inquiry: BookingInquiry, gross_amount: Decimal) -> Decimal:
+    """Extract the pre-tax commissionable subtotal from a tax-inclusive gross amount.
+    Tour Ceylon retains 100% of government taxes; the 85%/15% vendor/platform split applies to subtotal only.
+    """
+    gross = _money(gross_amount)
+    if gross <= 0:
+        return Decimal("0.00")
+    inq_sub = _money(getattr(inquiry, "subtotal", 0) or 0)
+    inq_tot = _money(getattr(inquiry, "total", 0) or 0)
+    if inq_sub > 0 and inq_tot > 0 and inq_sub <= inq_tot:
+        return _money(gross * (inq_sub / inq_tot))
+    inq_tax = _money(getattr(inquiry, "taxes", 0) or 0)
+    if inq_tax > 0 and inq_tot > inq_tax:
+        return _money(gross * ((inq_tot - inq_tax) / inq_tot))
+    return gross
+
+
 _FLAT_BOOKING_UNITS = frozenset({"per_vehicle", "per_group", "per_package"})
 
 
 def _compute_cart_item_line_total(item: dict) -> Decimal:
-    """Compute real line total for a cart item dict (stay nights, flat booking units, or per-traveler)."""
+    """Compute real line total for a cart item dict (stay nights, flat booking units, jeeps, children, add-ons)."""
     from app.payments.pricing import nights_between
 
     line_price = Decimal(str(item.get("price") or 0))
+    addons_raw = item.get("selected_add_ons") or item.get("selectedAddOns") or []
+    addons_total = Decimal("0")
+    if isinstance(addons_raw, list):
+        for a in addons_raw:
+            if isinstance(a, dict):
+                try:
+                    a_price = Decimal(str(a.get("price") or a.get("unit_price") or a.get("unitPrice") or 0))
+                    a_qty = max(1, int(Decimal(str(a.get("qty") or a.get("quantity") or 1))))
+                    if a_price > 0:
+                        addons_total += a_price * a_qty
+                except Exception:
+                    pass
+
     if line_price <= 0:
-        return Decimal("0")
+        return _money(addons_total)
     raw_unit = item.get("booking_unit") or item.get("bookingUnit")
     unit_val = str(getattr(raw_unit, "value", raw_unit) or "").lower()
     if unit_val in _FLAT_BOOKING_UNITS:
-        return _money(line_price)
+        if unit_val == "per_vehicle":
+            jeeps = max(1, int(Decimal(str(item.get("jeep_count") or item.get("jeepCount") or 1))))
+            return _money(line_price * jeeps + addons_total)
+        return _money(line_price + addons_total)
     is_stay = bool(
         item.get("selected_rooms")
         or item.get("selectedRooms")
@@ -96,9 +146,22 @@ def _compute_cart_item_line_total(item: dict) -> Decimal:
             or item.get("checkOutDate")
         )
         nights = nights_between(start, end)
-        return _money(line_price * nights)
+        return _money(line_price * nights + addons_total)
+
+    child_count = max(0, int(Decimal(str(item.get("child_count") or item.get("childCount") or 0))))
+    child_price_raw = item.get("child_price") or item.get("childPrice")
+    if child_count > 0 and child_price_raw is not None:
+        try:
+            cp = Decimal(str(child_price_raw))
+            adult_raw = item.get("adult_count") if item.get("adult_count") is not None else item.get("adultCount")
+            total_qty = max(int(Decimal(str(item.get("travel_count") or item.get("travelCount") or 1))), 1)
+            adults = max(0, int(Decimal(str(adult_raw)))) if adult_raw is not None else max(0, total_qty - child_count)
+            return _money(line_price * adults + cp * child_count + addons_total)
+        except Exception:
+            pass
+
     qty = max(int(Decimal(str(item.get("travel_count") or item.get("travelCount") or 1))), 1)
-    return _money(line_price * qty)
+    return _money(line_price * qty + addons_total)
 
 
 def resolve_inquiry_vendor_shares(db: Session, inquiry: BookingInquiry, gross_total: Decimal) -> List[tuple[UUID, Decimal]]:
@@ -199,7 +262,9 @@ def record_online_booking_earning(
     currency: str,
     service_start_at: Optional[datetime] = None,
 ) -> List[VendorLedgerEntry]:
-    """Called when a PayHere online payment is captured: credits +85% to each vendor in Pending Escrow."""
+    """Called when a PayHere online payment is captured: credits +85% of pre-tax subtotal
+    in LKR (converted from USD at configured FX rate) into Pending Escrow.
+    """
     fee_pct = get_platform_fee_percent(db)
     vendor_ratio = (Decimal("100") - fee_pct) / Decimal("100")
     now = _now()
@@ -209,21 +274,25 @@ def record_online_booking_earning(
     else:
         available_at = now + timedelta(hours=ESCROW_HOLD_HOURS_AFTER_START)
 
+    settled_gross, settled_currency, fx_note = _to_settlement_lkr(gross_amount, currency)
+    commissionable_total = _extract_pre_tax_amount(inquiry, settled_gross)
+    fx_suffix = f"; {fx_note}" if fx_note else ""
+
     created: List[VendorLedgerEntry] = []
-    for vendor_id, vendor_gross in resolve_inquiry_vendor_shares(db, inquiry, _money(gross_amount)):
-        net_earning = _money(vendor_gross * vendor_ratio)
+    for vendor_id, vendor_subtotal in resolve_inquiry_vendor_shares(db, inquiry, commissionable_total):
+        net_earning = _money(vendor_subtotal * vendor_ratio)
         entry = VendorLedgerEntry(
             vendor_id=vendor_id,
-            currency=currency.upper(),
+            currency=settled_currency,
             entry_type="online_earning",
             amount=net_earning,
-            gross_amount=vendor_gross,
+            gross_amount=vendor_subtotal,
             commission_rate=fee_pct,
             source_type="booking_inquiry",
             source_id=inquiry.id,
             booking_reference=inquiry.reference,
             available_at=available_at,
-            description=f"Online booking {inquiry.reference} ({100 - fee_pct:.0f}% vendor payout)",
+            description=f"Online booking {inquiry.reference} ({100 - fee_pct:.0f}% of pre-tax subtotal{fx_suffix})"[:300],
         )
         row = _insert_ledger_idempotent(db, entry)
         if row is not None:
@@ -236,14 +305,23 @@ def record_online_booking_refund(
     inquiry: BookingInquiry,
     refunded_gross_amount: Decimal,
     currency: str,
+    *,
+    entry_type: str = "refund_reversal",
+    source_override_id: Optional[UUID] = None,
+    description_override: Optional[str] = None,
 ) -> List[VendorLedgerEntry]:
-    """Called when a captured online booking is refunded (100% or 50%): reverses vendor's 85% share."""
+    """Called when a captured online booking is refunded or charged back: reverses vendor's 85%
+    pre-tax share in the same settlement currency (LKR) as the original online_earning entry.
+    """
     fee_pct = get_platform_fee_percent(db)
-    vendor_ratio = (Decimal("100") - fee_pct) / Decimal("100")
     now = _now()
 
+    settled_refund_gross, settled_currency, fx_note = _to_settlement_lkr(refunded_gross_amount, currency)
+    commissionable_refund = _extract_pre_tax_amount(inquiry, settled_refund_gross)
+    fx_suffix = f" ({fx_note})" if fx_note else ""
+
     created: List[VendorLedgerEntry] = []
-    for vendor_id, vendor_refund_gross in resolve_inquiry_vendor_shares(db, inquiry, _money(refunded_gross_amount)):
+    for vendor_id, vendor_refund_subtotal in resolve_inquiry_vendor_shares(db, inquiry, commissionable_refund):
         orig = (
             db.query(VendorLedgerEntry)
             .filter(
@@ -260,7 +338,16 @@ def record_online_booking_refund(
             else fee_pct
         )
         effective_vendor_ratio = (Decimal("100") - effective_fee_pct) / Decimal("100")
-        reversal = -_money(vendor_refund_gross * effective_vendor_ratio)
+        target_currency = orig.currency.upper() if orig is not None and orig.currency else settled_currency
+
+        # If legacy original earning was stored in USD while new refund settles in LKR, align currency with orig.
+        if orig is not None and orig.currency and orig.currency.upper() == currency.upper() and target_currency != settled_currency:
+            vendor_refund_subtotal = _extract_pre_tax_amount(inquiry, _money(refunded_gross_amount))
+            # Re-proportion across vendors if needed
+            shares_orig = dict(resolve_inquiry_vendor_shares(db, inquiry, vendor_refund_subtotal))
+            vendor_refund_subtotal = shares_orig.get(vendor_id, vendor_refund_subtotal)
+
+        reversal = -_money(vendor_refund_subtotal * effective_vendor_ratio)
         reversal_available_at = now
         if orig is not None and orig.available_at is not None:
             orig_avail = (
@@ -271,18 +358,23 @@ def record_online_booking_refund(
             if orig_avail > now:
                 reversal_available_at = orig.available_at
 
+        default_desc = (
+            f"Chargeback reversal for booking {inquiry.reference}{fx_suffix}"
+            if entry_type == "chargeback_reversal"
+            else f"Refund reversal for booking {inquiry.reference}{fx_suffix}"
+        )
         entry = VendorLedgerEntry(
             vendor_id=vendor_id,
-            currency=currency.upper(),
-            entry_type="refund_reversal",
+            currency=target_currency,
+            entry_type=entry_type,
             amount=reversal,
-            gross_amount=vendor_refund_gross,
+            gross_amount=vendor_refund_subtotal,
             commission_rate=effective_fee_pct,
             source_type="booking_inquiry",
-            source_id=inquiry.id,
+            source_id=source_override_id or inquiry.id,
             booking_reference=inquiry.reference,
             available_at=reversal_available_at,
-            description=f"Refund reversal for booking {inquiry.reference}",
+            description=(description_override or default_desc)[:300],
         )
         row = _insert_ledger_idempotent(db, entry)
         if row is not None:
@@ -300,8 +392,7 @@ def record_onsite_collection(
     """Vendor/Admin marks a confirmed Pay-at-Property booking as Paid On Site
     (or the 48h post-checkout auto-billing sweep records it automatically).
 
-    Debits -15% commission from the vendor's ledger (available immediately, so it
-    auto-offsets against online payouts or shows as Commission Owed).
+    Debits -15% commission on the pre-tax subtotal in LKR (auto-offsetting online earnings).
     """
     if inquiry.status not in (InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING):
         raise HTTPException(
@@ -316,37 +407,45 @@ def record_onsite_collection(
             detail="This booking is set to Online Card Payment, not Pay at Property.",
         )
 
-    gross = _money(collected_amount if collected_amount is not None else inquiry.total)
-    if gross <= 0:
+    if collected_amount is not None:
+        raw_gross = _money(collected_amount)
+        pre_tax_raw = _extract_pre_tax_amount(inquiry, raw_gross)
+    else:
+        inq_sub = _money(getattr(inquiry, "subtotal", 0) or 0)
+        pre_tax_raw = inq_sub if inq_sub > 0 else _extract_pre_tax_amount(inquiry, _money(inquiry.total))
+
+    if pre_tax_raw <= 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Collected amount must be positive.")
 
-    currency = str(getattr(inquiry.currency, "value", inquiry.currency) or "USD").upper()
+    raw_currency = str(getattr(inquiry.currency, "value", inquiry.currency) or "LKR").upper()
+    settled_subtotal, settled_currency, fx_note = _to_settlement_lkr(pre_tax_raw, raw_currency)
     fee_pct = get_platform_fee_percent(db)
     commission_ratio = fee_pct / Decimal("100")
     now = _now()
 
-    shares = resolve_inquiry_vendor_shares(db, inquiry, gross)
+    shares = resolve_inquiry_vendor_shares(db, inquiry, settled_subtotal)
     if not shares:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Could not identify the listing vendor for this booking.",
         )
 
+    fx_suffix = f"; {fx_note}" if fx_note else ""
     desc = (
-        f"Auto-billed Pay-at-Property commission for {inquiry.reference} ({fee_pct:.0f}% — 48h post-checkout window elapsed)"
+        f"Auto-billed Pay-at-Property commission for {inquiry.reference} ({fee_pct:.0f}% pre-tax — 48h post-checkout window elapsed{fx_suffix})"
         if auto_billed
-        else f"On-site payment collected for {inquiry.reference} ({fee_pct:.0f}% platform commission)"
-    )
+        else f"On-site payment collected for {inquiry.reference} ({fee_pct:.0f}% pre-tax platform commission{fx_suffix})"
+    )[:300]
 
     created: List[VendorLedgerEntry] = []
-    for vendor_id, vendor_gross in shares:
-        commission_due = -_money(vendor_gross * commission_ratio)
+    for vendor_id, vendor_subtotal in shares:
+        commission_due = -_money(vendor_subtotal * commission_ratio)
         entry = VendorLedgerEntry(
             vendor_id=vendor_id,
-            currency=currency,
+            currency=settled_currency,
             entry_type="onsite_commission_due",
             amount=commission_due,
-            gross_amount=vendor_gross,
+            gross_amount=vendor_subtotal,
             commission_rate=fee_pct,
             source_type="booking_inquiry",
             source_id=inquiry.id,
@@ -575,7 +674,7 @@ def get_vendor_balances(db: Session, vendor_id: UUID) -> Dict[str, Dict[str, Any
         for e in entries:
             amt = _money(e.amount)
             avail_ts = e.available_at if e.available_at.tzinfo else e.available_at.replace(tzinfo=timezone.utc)
-            if e.entry_type in ("online_earning", "refund_reversal", "online_refund_reversal") and avail_ts > now:
+            if e.entry_type in ("online_earning", "refund_reversal", "online_refund_reversal", "chargeback_reversal") and avail_ts > now:
                 pending_escrow += amt
             else:
                 available_raw += amt
@@ -588,7 +687,7 @@ def get_vendor_balances(db: Session, vendor_id: UUID) -> Dict[str, Dict[str, Any
                 g = _money(e.gross_amount)
                 total_gross += g
                 total_commission += _money(g - amt)
-            elif e.entry_type in ("refund_reversal", "online_refund_reversal") and e.gross_amount is not None:
+            elif e.entry_type in ("refund_reversal", "online_refund_reversal", "chargeback_reversal") and e.gross_amount is not None:
                 g = _money(e.gross_amount)
                 total_gross -= g
                 total_commission -= _money(g - abs(amt))
@@ -797,7 +896,7 @@ def submit_bank_deposit_settlement(
 
 def mark_payhere_settlement_paid(db: Session, settlement: VendorCommissionSettlement) -> None:
     """Called by PayHere webhook when a vendor's online commission payment succeeds."""
-    if settlement.status == "paid":
+    if settlement.status in ("paid", "verified"):
         return
     now = _now()
     settlement.status = "paid"
@@ -831,8 +930,8 @@ def review_bank_deposit_settlement(
 ) -> VendorCommissionSettlement:
     """Admin verifies (or rejects) a vendor's bank deposit commission receipt.
 
-    Admin may confirm/override `verified_amount` and `bank_reference` from the actual
-    company bank statement; duplicate verified bank references are blocked automatically.
+    Guards strictly against double-crediting PayHere settlements: only `method='bank_deposit'`
+    in `status='submitted'` can be reviewed here.
     """
     from sqlalchemy import func
 
@@ -844,7 +943,12 @@ def review_bank_deposit_settlement(
     )
     if settlement is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Settlement not found.")
-    if settlement.status not in ("submitted", "pending"):
+    if (settlement.method or "").lower() != "bank_deposit":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only bank deposit settlements can be reviewed manually. PayHere settlements verify automatically via webhook.",
+        )
+    if settlement.status != "submitted":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Settlement is already '{settlement.status}'.",
@@ -982,6 +1086,39 @@ def create_admin_payout(
     return payout
 
 
+def cancel_admin_payout(
+    db: Session,
+    payout_id: UUID,
+    admin_user: User,
+    *,
+    reason: Optional[str] = None,
+) -> VendorPayout:
+    """Cancel a pending/processing payout so its reserved funds immediately return to available_for_payout."""
+    payout = (
+        db.query(VendorPayout)
+        .filter(VendorPayout.id == payout_id)
+        .with_for_update()
+        .first()
+    )
+    if payout is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payout not found.")
+    if payout.status not in ("pending", "processing"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Only pending or processing payouts can be cancelled (current status: '{payout.status}').",
+        )
+
+    now = _now()
+    payout.status = "cancelled"
+    payout.updated_at = now
+    clean_reason = (reason or "Cancelled by admin").strip()[:400]
+    audit = f"[Cancelled by {admin_user.email} on {now.strftime('%Y-%m-%d %H:%M UTC')}: {clean_reason}]"
+    payout.notes = (f"{payout.notes}\n{audit}" if payout.notes else audit)[:1000]
+    db.commit()
+    db.refresh(payout)
+    return payout
+
+
 def mark_payout_paid(
     db: Session,
     payout_id: UUID,
@@ -1003,9 +1140,71 @@ def mark_payout_paid(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payout not found.")
     if payout.status == "paid":
         return payout
+    if payout.status not in ("pending", "processing"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot mark payout '{payout.status}' as paid.",
+        )
 
     if not bank_reference or not bank_reference.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bank transfer reference is required.")
+
+    clean_ref = bank_reference.strip()[:120]
+    dup_ref = (
+        db.query(VendorPayout)
+        .filter(
+            VendorPayout.id != payout.id,
+            func.lower(VendorPayout.bank_reference) == clean_ref.lower(),
+            VendorPayout.status == "paid",
+        )
+        .first()
+    )
+    if dup_ref is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Bank reference '{clean_ref}' was already used on payout {dup_ref.reference}.",
+        )
+
+    clean_sha256 = (receipt_sha256 or "").strip().lower()[:64] or None
+    if clean_sha256:
+        dup_file = (
+            db.query(VendorPayout)
+            .filter(
+                VendorPayout.id != payout.id,
+                VendorPayout.receipt_sha256 == clean_sha256,
+                VendorPayout.status == "paid",
+            )
+            .first()
+        )
+        if dup_file is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This exact payout slip file was already recorded on payout {dup_file.reference}.",
+            )
+
+    # Re-validate available balance against refunds/chargebacks that may have landed since creation.
+    cur = payout.currency.upper()
+    balances = get_vendor_balances(db, payout.vendor_id)
+    available_total = _money(balances.get(cur, {}).get("available_for_payout", 0))
+    other_pending = (
+        db.query(VendorPayout)
+        .filter(
+            VendorPayout.vendor_id == payout.vendor_id,
+            VendorPayout.currency == cur,
+            VendorPayout.id != payout.id,
+            VendorPayout.status.in_(("pending", "processing")),
+        )
+        .all()
+    )
+    other_reserved = sum((_money(p.amount) for p in other_pending), Decimal("0"))
+    if _money(payout.amount) > max(Decimal("0"), _money(available_total - other_reserved)):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Vendor's available balance in {cur} has dropped below {payout.amount:.2f} "
+                f"(likely due to a refund or chargeback). Cancel this payout and create a new one for the updated balance."
+            ),
+        )
 
     clean_receipt_url: Optional[str] = None
     if receipt_url and receipt_url.strip():
@@ -1019,11 +1218,11 @@ def mark_payout_paid(
 
     now = _now()
     payout.status = "paid"
-    payout.bank_reference = bank_reference.strip()[:120]
+    payout.bank_reference = clean_ref
     if clean_receipt_url:
         payout.receipt_url = clean_receipt_url
-    if receipt_sha256 and receipt_sha256.strip():
-        payout.receipt_sha256 = receipt_sha256.strip().lower()[:64]
+    if clean_sha256:
+        payout.receipt_sha256 = clean_sha256
     payout.paid_by = admin_user.id
     payout.paid_at = now
     payout.updated_at = now
@@ -1046,6 +1245,46 @@ def mark_payout_paid(
     db.commit()
     db.refresh(payout)
     return payout
+
+
+def create_manual_ledger_adjustment(
+    db: Session,
+    *,
+    vendor_id: UUID,
+    currency: str,
+    amount: Decimal,
+    reason: str,
+    admin_user: User,
+    booking_reference: Optional[str] = None,
+) -> VendorLedgerEntry:
+    """Post an audited manual credit (+) or debit (-) adjustment to a vendor's ledger."""
+    vendor = db.get(User, vendor_id)
+    if vendor is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vendor not found.")
+    amt = _money(amount)
+    if amt == Decimal("0.00"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Adjustment amount cannot be zero.")
+    clean_reason = (reason or "").strip()
+    if len(clean_reason) < 3:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A clear adjustment reason is required.")
+
+    now = _now()
+    entry = VendorLedgerEntry(
+        vendor_id=vendor_id,
+        currency=currency.strip().upper()[:3],
+        entry_type="manual_adjustment",
+        amount=amt,
+        gross_amount=abs(amt),
+        source_type="manual_adjustment",
+        source_id=uuid.uuid4(),
+        booking_reference=(booking_reference or "").strip()[:64] or None,
+        available_at=now,
+        description=f"[Admin {admin_user.email}] {clean_reason}"[:300],
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return entry
 
 
 def get_admin_finance_overview(db: Session) -> Dict[str, Any]:
@@ -1082,7 +1321,7 @@ def get_admin_finance_overview(db: Session) -> Dict[str, Any]:
         b = vc_buckets[key]
         amt = _money(e.amount)
         avail_ts = e.available_at if e.available_at.tzinfo else e.available_at.replace(tzinfo=timezone.utc)
-        if e.entry_type in ("online_earning", "refund_reversal", "online_refund_reversal") and avail_ts > now:
+        if e.entry_type in ("online_earning", "refund_reversal", "online_refund_reversal", "chargeback_reversal") and avail_ts > now:
             b["pending_escrow"] += amt
         else:
             b["available_raw"] += amt
@@ -1093,7 +1332,7 @@ def get_admin_finance_overview(db: Session) -> Dict[str, Any]:
             g = _money(e.gross_amount)
             b["gross"] += g
             b["commission"] += _money(g - amt)
-        elif e.entry_type in ("refund_reversal", "online_refund_reversal") and e.gross_amount is not None:
+        elif e.entry_type in ("refund_reversal", "online_refund_reversal", "chargeback_reversal") and e.gross_amount is not None:
             g = _money(e.gross_amount)
             b["gross"] -= g
             b["commission"] -= _money(g - abs(amt))

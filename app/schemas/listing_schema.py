@@ -1,7 +1,7 @@
 from datetime import datetime, time
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.enum import (
     BookingUnit,
@@ -40,7 +40,7 @@ class CoordinateMixin(BaseModel):
 
 class HotelDetailBase(BaseModel):
     property_type: PropertyType
-    star_rating: int
+    star_rating: int | None = None
     check_in_time: time
     check_out_time: time
     child_policy: str | None = None
@@ -143,6 +143,9 @@ class TourDetailBase(BaseModel):
     child_policy: str | None = None
     accessibility_info: str | None = None
     pricing_config: dict | None = None
+    extra_details: dict | None = Field(default=None, validation_alias=AliasChoices("extra_details", "extraDetails"))
+
+    model_config = ConfigDict(populate_by_name=True)
 
     @field_validator(
         "itinerary_highlights",
@@ -187,6 +190,9 @@ class TourDetailUpdate(BaseModel):
     child_policy: str | None = None
     accessibility_info: str | None = None
     pricing_config: dict | None = None
+    extra_details: dict | None = Field(default=None, validation_alias=AliasChoices("extra_details", "extraDetails"))
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class TourDetailResponse(TourDetailBase):
@@ -423,6 +429,7 @@ class ListingVariantPricingInput(ListingVariantPricingResponse):
 
 
 class ListingVariantCreate(BaseModel):
+    id: UUID | None = None
     name: str
     booking_unit: BookingUnit
     capacity_min: int | None = None
