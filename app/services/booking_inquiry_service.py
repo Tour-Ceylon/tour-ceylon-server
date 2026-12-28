@@ -156,6 +156,8 @@ class BookingInquiryService:
             try:
                 self._auto_provision_stay_bookings(db_inquiry, confirm=is_instant_pay_at_property)
                 if is_instant_pay_at_property:
+                    from app.services.ota_lifecycle_service import create_bell_notification_safe
+                    create_bell_notification_safe(self.db, db_inquiry, "converted_to_booking")
                     self.db.commit()
                     self.db.refresh(db_inquiry)
             except HTTPException:
@@ -497,7 +499,14 @@ class BookingInquiryService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This request is already confirmed. Please contact support to change or cancel it.",
             )
+        was_already_cancelled = db_inquiry.status == InquiryStatus.CANCELLED
         self.transition_status(db_inquiry, InquiryStatus.CANCELLED, by_customer=True)
+        if not was_already_cancelled:
+            try:
+                from app.services.ota_lifecycle_service import dispatch_booking_cancelled_emails
+                dispatch_booking_cancelled_emails(self.db, db_inquiry, cancelled_by="customer")
+            except Exception as exc:
+                logger.warning("Failed to dispatch cancellation emails for %s: %s", db_inquiry.reference, exc)
         return self.get_public_view(reference)
 
     def create_quote_request(self, data: QuoteRequestCreate) -> BookingInquiryResponse:
@@ -1232,6 +1241,48 @@ class BookingInquiryService:
 
                     from app.services.stay_pricing import compute_effective_stay_room_price
 
+                    def _parse_room_max_guests(raw_val) -> int:
+                        if raw_val is None:
+                            return 2
+                        if isinstance(raw_val, (int, float)):
+                            return max(1, int(raw_val))
+                        digits = "".join(ch for ch in str(raw_val) if ch.isdigit())
+                        return max(1, int(digits)) if digits else 2
+
+                    # Enforce Booking.com-style room max_guests capacity on the server:
+                    # total requested guests for this stay MUST NOT exceed sum(room.max_guests * qty).
+                    try:
+                        item_pax = int(item.get("passengers") or 0)
+                    except (ValueError, TypeError):
+                        item_pax = 0
+                    try:
+                        inquiry_pax = int(db_inquiry.number_of_travelers or 1)
+                    except (ValueError, TypeError):
+                        inquiry_pax = 1
+                    is_single_item_cart = len(db_inquiry.cart_items or []) == 1
+                    requested_guests = max(
+                        1,
+                        max(item_pax, inquiry_pax) if is_single_item_cart else (item_pax or inquiry_pax),
+                    )
+
+                    selected_room_capacity = sum(
+                        _parse_room_max_guests(rb["room_type"].max_guests) * max(1, int(rb["qty"]))
+                        for rb in rooms_to_book
+                    )
+                    if requested_guests > selected_room_capacity:
+                        logger.warning(
+                            f"Stay guest capacity exceeded for {prop.name}: requested={requested_guests}, "
+                            f"selected_room_capacity={selected_room_capacity}"
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=(
+                                f"Your selected rooms at '{prop.name}' accommodate up to "
+                                f"{selected_room_capacity} guest(s), but {requested_guests} guest(s) "
+                                f"were requested. Please select additional rooms or reduce your guest count."
+                            ),
+                        )
+
                     total_item_price = Decimal(str(item.get("price") or 0))
                     total_qty = sum(rb["qty"] for rb in rooms_to_book)
                     fallback_unit_rate = total_item_price / Decimal(str(max(1, total_qty)))
@@ -1239,10 +1290,11 @@ class BookingInquiryService:
 
                     # Allocate units for each requested room type with pessimistic locking (SRV-PRC-09)
                     inactive_statuses = {"maintenance", "blocked", "inactive", "out_of_service"}
-                    units_to_allocate = []
+                    allocated_room_entries: list[tuple[StayRoomUnit, StayRoomType, Decimal, int]] = []
                     for rb in rooms_to_book:
                         room_type = rb["room_type"]
                         requested_qty = rb["qty"]
+                        rt_max_guests = _parse_room_max_guests(room_type.max_guests)
                         effective_rate, _, _ = compute_effective_stay_room_price(
                             room_type.base_price,
                             discounts=getattr(room_type, "discounts", None),
@@ -1294,20 +1346,40 @@ class BookingInquiryService:
                                 ),
                             )
 
-                        units_to_allocate = available_units[:requested_qty]
-                        for unit in units_to_allocate:
-                            stay_booking_room = StayBookingRoom(
-                                stay_booking_id=stay_booking.id,
-                                room_unit_id=unit.id,
-                                room_type_id=room_type.id,
-                                check_in_date=check_in,
-                                check_out_date=check_out,
-                                nightly_rate=room_nightly_rate,
-                                guests=1,
-                                metadata_json={}
-                            )
-                            self.db.add(stay_booking_room)
-                        self.db.flush()
+                        for unit in available_units[:requested_qty]:
+                            allocated_room_entries.append((unit, room_type, room_nightly_rate, rt_max_guests))
+
+                    # Distribute requested_guests proportionally across allocated rooms (respecting each room's max_guests)
+                    assigned_counts = [1] * len(allocated_room_entries)
+                    extra_guests = max(0, requested_guests - len(allocated_room_entries))
+                    while extra_guests > 0:
+                        progressed = False
+                        for idx, (_unit, _rt, _rate, rt_cap) in enumerate(allocated_room_entries):
+                            if extra_guests <= 0:
+                                break
+                            if assigned_counts[idx] < rt_cap:
+                                assigned_counts[idx] += 1
+                                extra_guests -= 1
+                                progressed = True
+                        if not progressed:
+                            break
+
+                    for (unit, room_type, room_nightly_rate, _rt_cap), room_guests in zip(
+                        allocated_room_entries, assigned_counts
+                    ):
+                        stay_booking_room = StayBookingRoom(
+                            stay_booking_id=stay_booking.id,
+                            room_unit_id=unit.id,
+                            room_type_id=room_type.id,
+                            check_in_date=check_in,
+                            check_out_date=check_out,
+                            nightly_rate=room_nightly_rate,
+                            guests=room_guests,
+                            metadata_json={}
+                        )
+                        self.db.add(stay_booking_room)
+                    self.db.flush()
+                    units_to_allocate = [entry[0] for entry in allocated_room_entries]
 
                     self.db.flush()
                     if commit:

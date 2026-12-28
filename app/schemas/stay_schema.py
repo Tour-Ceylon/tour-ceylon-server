@@ -372,6 +372,10 @@ class StayAvailabilitySearchResponse(BaseModel):
     property_id: UUID = Field(alias="propertyId")
     check_in_date: date = Field(alias="checkInDate")
     check_out_date: date = Field(alias="checkOutDate")
+    requested_guests: int = Field(default=1, alias="requestedGuests")
+    total_available_units: int = Field(default=0, alias="totalAvailableUnits")
+    total_available_guest_capacity: int = Field(default=0, alias="totalAvailableGuestCapacity")
+    can_accommodate_guests: bool = Field(default=True, alias="canAccommodateGuests")
     room_types: list[StayAvailabilityRoomTypeResponse] = Field(default_factory=list, alias="roomTypes")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)

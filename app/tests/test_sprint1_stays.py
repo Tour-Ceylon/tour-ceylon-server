@@ -664,3 +664,188 @@ def test_stays_booking_rejects_past_check_in_date_with_400(db):
     )
     assert res.status_code == 400
     assert "past" in res.json()["detail"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 6. Booking.com Multi-Room Capacity & Over-Capacity Rejection (20 Guests Guard)
+# ---------------------------------------------------------------------------
+
+
+def test_stay_multi_room_availability_and_max_guest_enforcement(db):
+    from fastapi import HTTPException
+    from app.models.enum import CurrencyCode, PaymentMethod
+    from app.models.stay import StayBooking, StayBookingRoom
+    from app.schemas.booking_inquiry_schema import BookingInquiryCreate, CartItemSchema
+    from app.services.booking_inquiry_service import BookingInquiryService
+
+    vendor = _seed_user(db, UserRole.VENDOR, "vendor-cap@example.com", vendor_status="approved")
+    _seed_user(db, UserRole.ADMIN, "admin-cap@example.com")
+    prop = _create_published_property(
+        db,
+        vendor,
+        name="Payment Testing Resort",
+        room_types=[
+            StayRoomTypeInput(
+                name="Deluxe Room",
+                count=4,
+                maxGuests=4,
+                basePrice=Decimal("9800.00"),
+                currency="LKR",
+            )
+        ],
+    )
+    rt = prop.room_types[0]
+    inv = StayInventoryService(db)
+    check_in = _today_colombo() + timedelta(days=7)
+    check_out = check_in + timedelta(days=1)
+
+    # 1. 6 guests fits across 2x 4-guest Deluxe Rooms (total property capacity = 16)
+    avail_6 = inv.search_availability(
+        StayAvailabilitySearchRequest(
+            propertyId=prop.id,
+            checkInDate=check_in,
+            checkOutDate=check_out,
+            guests=6,
+        )
+    )
+    assert avail_6.can_accommodate_guests is True
+    assert avail_6.total_available_units == 4
+    assert avail_6.total_available_guest_capacity == 16
+    assert len(avail_6.room_types) == 1
+    assert avail_6.room_types[0].available_count == 4
+    assert avail_6.room_types[0].max_guests == 4
+
+    # 2. 21 guests exceeds entire property capacity (16): still returns room data + canAccommodateGuests=False
+    avail_21 = inv.search_availability(
+        StayAvailabilitySearchRequest(
+            propertyId=prop.id,
+            checkInDate=check_in,
+            checkOutDate=check_out,
+            guests=21,
+        )
+    )
+    assert avail_21.can_accommodate_guests is False
+    assert avail_21.total_available_guest_capacity == 16
+    assert len(avail_21.room_types) == 1
+
+    inq_svc = BookingInquiryService(db)
+
+    # 3. Attempting to book 1x Deluxe Room (max 4) for 20 guests MUST be rejected with HTTP 400
+    with pytest.raises(HTTPException) as exc_20:
+        inq_svc.create_inquiry(
+            BookingInquiryCreate(
+                firstName="Over",
+                lastName="Capacity",
+                email="overcap@example.com",
+                phone="+94771234567",
+                nationality="Sri Lanka",
+                numberOfTravelers=20,
+                paymentMethod=PaymentMethod.PAY_AT_PROPERTY,
+                currency=CurrencyCode.LKR,
+                cartItems=[
+                    CartItemSchema(
+                        listingId=str(prop.listing_id),
+                        title=prop.name,
+                        travelDate=f"{check_in.isoformat()} to {check_out.isoformat()}",
+                        travelDateEnd=check_out.isoformat(),
+                        travelCount=1,
+                        passengers=20,
+                        price=Decimal("9800.00"),
+                        baseCurrency=CurrencyCode.LKR,
+                        selectedRooms=[
+                            {
+                                "roomId": str(rt.id),
+                                "roomTypeId": str(rt.id),
+                                "roomName": rt.name,
+                                "qty": 1,
+                                "maxGuests": 4,
+                                "price": 9800,
+                            }
+                        ],
+                    )
+                ],
+            )
+        )
+    assert exc_20.value.status_code == 400
+    assert "accommodate up to 4" in exc_20.value.detail
+    assert db.query(StayBooking).count() == 0
+
+    # 4. Tampering numberOfTravelers=20 while item.passengers=2 on a single-stay cart MUST also fail
+    with pytest.raises(HTTPException) as exc_tamper:
+        inq_svc.create_inquiry(
+            BookingInquiryCreate(
+                firstName="Tamper",
+                lastName="Guest",
+                email="tamper@example.com",
+                phone="+94771234567",
+                nationality="Sri Lanka",
+                numberOfTravelers=20,
+                paymentMethod=PaymentMethod.PAY_AT_PROPERTY,
+                currency=CurrencyCode.LKR,
+                cartItems=[
+                    CartItemSchema(
+                        listingId=str(prop.listing_id),
+                        title=prop.name,
+                        travelDate=f"{check_in.isoformat()} to {check_out.isoformat()}",
+                        travelDateEnd=check_out.isoformat(),
+                        travelCount=1,
+                        passengers=2,
+                        price=Decimal("9800.00"),
+                        baseCurrency=CurrencyCode.LKR,
+                        selectedRooms=[
+                            {
+                                "roomId": str(rt.id),
+                                "roomTypeId": str(rt.id),
+                                "roomName": rt.name,
+                                "qty": 1,
+                                "maxGuests": 4,
+                                "price": 9800,
+                            }
+                        ],
+                    )
+                ],
+            )
+        )
+    assert exc_tamper.value.status_code == 400
+    assert db.query(StayBooking).count() == 0
+
+    # 5. Valid multi-room booking: 2x Deluxe Rooms (max 8) for 6 guests succeeds & distributes 3 + 3 in DB
+    created = inq_svc.create_inquiry(
+        BookingInquiryCreate(
+            firstName="Family",
+            lastName="Group",
+            email="family6@example.com",
+            phone="+94771234567",
+            nationality="Sri Lanka",
+            numberOfTravelers=6,
+            paymentMethod=PaymentMethod.PAY_AT_PROPERTY,
+            currency=CurrencyCode.LKR,
+            cartItems=[
+                CartItemSchema(
+                    listingId=str(prop.listing_id),
+                    title=prop.name,
+                    travelDate=f"{check_in.isoformat()} to {check_out.isoformat()}",
+                    travelDateEnd=check_out.isoformat(),
+                    travelCount=2,
+                    passengers=6,
+                    price=Decimal("19600.00"),
+                    baseCurrency=CurrencyCode.LKR,
+                    selectedRooms=[
+                        {
+                            "roomId": str(rt.id),
+                            "roomTypeId": str(rt.id),
+                            "roomName": rt.name,
+                            "qty": 2,
+                            "maxGuests": 4,
+                            "price": 9800,
+                        }
+                    ],
+                )
+            ],
+        )
+    )
+    assert created.reference
+    rooms_in_db = db.query(StayBookingRoom).all()
+    assert len(rooms_in_db) == 2
+    assert sorted(r.guests for r in rooms_in_db) == [3, 3]
+    assert sum(r.guests for r in rooms_in_db) == 6

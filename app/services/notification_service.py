@@ -246,26 +246,27 @@ class NotificationService:
             )
             items.append(confirmation_item)
         
-        # Support information
-        support = {
-            "email": "support@travelreadytours.com",
-            "phone": "+94 77 123 4567"
-        }
-        
-        # Next steps
-        next_steps = [
-            "Our travel team will contact you with final pickup/details.",
-            "Keep this reference number for support.",
-            "Please check your email for future voucher updates."
-        ]
-        
-        # Important notes
-        important_notes = [
-            "This confirmation is subject to availability.",
-            "Final details will be provided 24-48 hours before travel.",
-            "Please arrive at pickup location 15 minutes early."
-        ]
-        
+        # Support information (loaded from environment settings — never fake placeholder numbers)
+        from app.config.settings import settings
+
+        support_email = (
+            getattr(settings, "SUPPORT_EMAIL", None)
+            or getattr(settings, "INQUIRY_EMAIL", None)
+            or getattr(settings, "EMAIL_FROM", None)
+            or "info@trt.lk"
+        )
+        support_phone = (getattr(settings, "SUPPORT_PHONE", None) or "").strip()
+        support = {"email": support_email}
+        if support_phone:
+            support["phone"] = support_phone
+
+        has_stay = any(
+            isinstance(ci, dict)
+            and (ci.get("selectedRooms") or ci.get("selected_rooms") or str(ci.get("type") or "").lower() in ("stay", "hotel"))
+            for ci in (inquiry.cart_items or [])
+        )
+        pm_val = str(getattr(inquiry.payment_method, "value", inquiry.payment_method) or "").lower()
+
         inquiry_status_val = str(getattr(inquiry.status, "value", inquiry.status) or "").lower()
         if notification.type == NotificationType.BOOKING_CANCELLED or inquiry_status_val == "cancelled":
             preview_status = "cancelled"
@@ -273,6 +274,38 @@ class NotificationService:
             preview_status = "quoted"
         else:
             preview_status = "confirmed"
+
+        if preview_status == "cancelled":
+            next_steps = [
+                "No further action is required from your side.",
+                "If you paid online, any eligible refund will appear on your card within 5–10 business days.",
+                f"Contact {support_email} with reference {inquiry.reference} if you need assistance.",
+            ]
+            important_notes = [
+                "This booking has been cancelled and reserved inventory has been released.",
+            ]
+        elif has_stay:
+            next_steps = [
+                f"Present your booking reference ({inquiry.reference}) at the property reception upon check-in.",
+                "Pay the balance at the property upon arrival."
+                if pm_val == "pay_at_property"
+                else "Your payment receipt has been sent to your email.",
+                "Keep this reference handy if you need to modify or cancel in My Bookings.",
+            ]
+            important_notes = [
+                "Standard hotel check-in/check-out times and cancellation rules apply.",
+                "Bring a valid passport or national ID matching the booking name.",
+            ]
+        else:
+            next_steps = [
+                f"Keep your booking reference ({inquiry.reference}) ready for your operator/guide.",
+                "Check your email for full voucher and pickup instructions.",
+                f"Contact {support_email} if your schedule or guest count changes.",
+            ]
+            important_notes = [
+                "Please be ready at your meeting or pickup point 15 minutes before the scheduled start time.",
+                "Final operator contact details are shared ahead of your travel date.",
+            ]
 
         return BookingConfirmationPreviewResponse(
             reference=inquiry.reference,

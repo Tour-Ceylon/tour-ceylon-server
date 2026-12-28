@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import mimetypes
 import re
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from app.config.settings import settings
+
+logger = logging.getLogger("app.storage")
 
 CACHE_CONTROL = "public, max-age=31536000, immutable"
 
@@ -50,18 +53,30 @@ def _get_client():
     except ImportError as exc:  # pragma: no cover
         raise StorageError("boto3 is not installed") from exc
 
+    config_kwargs = {
+        "signature_version": "s3v4",
+        "connect_timeout": 15,
+        "read_timeout": 60,
+        "retries": {"max_attempts": 4, "mode": "standard"},
+        # Required for boto3/botocore >= 1.36 compatibility with Cloudflare R2
+        # (avoids automatic x-amz-checksum-crc32 / streaming checksum rejections).
+        "request_checksum_calculation": "when_required",
+        "response_checksum_validation": "when_required",
+    }
+    try:
+        client_config = Config(**config_kwargs)
+    except TypeError:
+        config_kwargs.pop("request_checksum_calculation", None)
+        config_kwargs.pop("response_checksum_validation", None)
+        client_config = Config(**config_kwargs)
+
     return boto3.client(
         "s3",
         endpoint_url=f"https://{settings.R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
         aws_access_key_id=settings.R2_ACCESS_KEY_ID,
         aws_secret_access_key=settings.R2_SECRET_ACCESS_KEY,
         region_name="auto",
-        config=Config(
-            signature_version="s3v4",
-            connect_timeout=5,
-            read_timeout=30,
-            retries={"max_attempts": 3, "mode": "standard"},
-        ),
+        config=client_config,
     )
 
 
@@ -161,6 +176,14 @@ def put(data: bytes, key: str, content_type: str) -> StoredObject:
             CacheControl=CACHE_CONTROL,
         )
     except _client_errors() as exc:
+        logger.error(
+            "R2 upload failed (bucket=%s key=%s bytes=%s content_type=%s): %s",
+            settings.R2_BUCKET,
+            key,
+            len(data),
+            content_type,
+            exc,
+        )
         raise StorageError("R2 upload failed") from exc
 
     width = height = None

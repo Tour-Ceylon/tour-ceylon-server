@@ -432,10 +432,12 @@ class StayInventoryService:
 
         nr_pct = parse_non_refundable_discount_percent(property_record.policies)
         results: list[StayAvailabilityRoomTypeResponse] = []
+        total_available_units = 0
+        total_available_guest_capacity = 0
+
         for room_type in room_types:
             max_guests = self._safe_int(room_type.max_guests)
-            if max_guests is not None and payload.guests > max_guests:
-                continue
+            effective_max_guests = max_guests if max_guests is not None and max_guests > 0 else 2
 
             effective_rate, _, _ = compute_effective_stay_room_price(
                 room_type.base_price,
@@ -457,6 +459,10 @@ class StayInventoryService:
             room_entries = grouped_entries.get(room_type.id, [])
             total_listed_units = len(room_type.room_units) if room_type.room_units else 0
             available_count = min([entry.available_units for entry in room_entries], default=total_listed_units) if room_entries else total_listed_units
+            available_count = max(0, int(available_count))
+
+            total_available_units += available_count
+            total_available_guest_capacity += available_count * effective_max_guests
 
             nightly_prices = [
                 StayAvailabilityNightResponse(
@@ -478,7 +484,7 @@ class StayInventoryService:
                     nightlyPrices=nightly_prices,
                     totalPrice=total_price,
                     cancellationInfo=(property_record.policies or {}).get("ratePlans"),
-                    maxGuests=max_guests,
+                    maxGuests=effective_max_guests,
                     effectiveNightlyRate=effective_rate,
                     discounts=list(room_type.discounts or []),
                     nonRefundableAvailable=nr_available,
@@ -491,6 +497,10 @@ class StayInventoryService:
             propertyId=payload.property_id,
             checkInDate=payload.check_in_date,
             checkOutDate=payload.check_out_date,
+            requestedGuests=payload.guests,
+            totalAvailableUnits=total_available_units,
+            totalAvailableGuestCapacity=total_available_guest_capacity,
+            canAccommodateGuests=(total_available_units > 0 and total_available_guest_capacity >= payload.guests),
             roomTypes=results,
         )
 
@@ -680,8 +690,13 @@ class StayInventoryService:
         for item in payload.items:
             room_type = room_type_map[item.room_type_id]
             max_guests = self._safe_int(room_type.max_guests)
-            if max_guests is not None and item.guests > max_guests:
-                raise ValueError(f"Requested guests exceed max guests for room type {room_type.name}")
+            per_room_max = max_guests if max_guests is not None and max_guests > 0 else 2
+            total_item_max_guests = per_room_max * max(1, int(item.room_count))
+            if item.guests > total_item_max_guests:
+                raise ValueError(
+                    f"Requested guests ({item.guests}) exceed max guest capacity ({total_item_max_guests}) "
+                    f"for {item.room_count}x {room_type.name} ({per_room_max} max guests/room)"
+                )
 
             nightly_rate, _, _ = compute_effective_stay_room_price(
                 room_type.base_price,
@@ -712,7 +727,13 @@ class StayInventoryService:
             if booking_item is not None:
                 self.db.add(booking_item)
 
-            for room_unit in selected_units:
+            # Distribute total item.guests across allocated room units without exceeding per_room_max
+            remaining_guests = max(1, int(item.guests))
+            unit_count = len(selected_units)
+            for idx, room_unit in enumerate(selected_units):
+                rooms_left = unit_count - idx
+                assigned = min(per_room_max, max(1, (remaining_guests + rooms_left - 1) // rooms_left)) if remaining_guests > 0 else 1
+                remaining_guests = max(0, remaining_guests - assigned)
                 self.db.add(
                     StayBookingRoom(
                         stay_booking_id=stay_booking.id,
@@ -721,7 +742,7 @@ class StayInventoryService:
                         check_in_date=payload.check_in_date,
                         check_out_date=payload.check_out_date,
                         nightly_rate=nightly_rate,
-                        guests=item.guests,
+                        guests=assigned,
                         metadata_json={"travelers": item.travelers},
                     )
                 )

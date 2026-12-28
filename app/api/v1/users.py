@@ -405,6 +405,7 @@ def update_user(
             detail="User with this email already exists"
         )
     
+    previous_vendor_status = existing_user.vendor_status
     try:
         updated_user = user_repo.update(user_id, user_data)
         if updated_user and user_data.approved_categories is not None:
@@ -426,6 +427,22 @@ def update_user(
                 vendor_status=updated_user.vendor_status,
                 approved_categories=updated_user.approved_categories,
                 company_name=updated_user.company_name
+            )
+        if (
+            updated_user
+            and updated_user.email
+            and updated_user.vendor_status
+            and updated_user.vendor_status != previous_vendor_status
+            and str(updated_user.vendor_status).lower() in ("approved", "rejected", "suspended")
+        ):
+            from app.integrations.email_provider import email_provider
+            from app.services.ota_lifecycle_service import _run_bg
+
+            _run_bg(
+                email_provider.send_vendor_account_status_email,
+                vendor_email=updated_user.email,
+                vendor_name=updated_user.company_name or updated_user.full_name or updated_user.email,
+                new_status=str(updated_user.vendor_status),
             )
         return updated_user
     except HTTPException:

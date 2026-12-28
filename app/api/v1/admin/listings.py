@@ -401,11 +401,30 @@ async def update_listing_status(
     category: AdminListingCategory,
     listing_id: UUID,
     payload: ListingStatusUpdateRequest,
+    db: Session = Depends(get_db),
     service: AdminDashboardService = Depends(get_admin_service),
     current_user: User = Depends(require_role([UserRole.ADMIN])),
 ):
     result = service.update_listing_status(category, listing_id, payload.status, reason=payload.reason)
     invalidate_namespaces("listings", "stays")
+    try:
+        listing = db.get(Listing, listing_id)
+        if listing is not None and listing.vendor_id:
+            vendor = db.get(User, listing.vendor_id)
+            if vendor and vendor.email:
+                from app.integrations.email_provider import email_provider
+                from app.services.ota_lifecycle_service import _run_bg
+
+                _run_bg(
+                    email_provider.send_vendor_listing_moderation_email,
+                    vendor_email=vendor.email,
+                    vendor_name=vendor.company_name or vendor.full_name or vendor.email,
+                    listing_title=listing.title,
+                    new_status=str(getattr(payload.status, "value", payload.status)),
+                    reason=payload.reason,
+                )
+    except Exception:
+        pass
     return result
 
 

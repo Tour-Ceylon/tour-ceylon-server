@@ -61,6 +61,7 @@ class ListingRepository:
             joinedload(Listing.transfer_detail),
             joinedload(Listing.activity_detail),
             selectinload(Listing.media_assets),
+            selectinload(Listing.reviews),
             selectinload(Listing.variants).selectinload(ListingVariant.pricing_rules),
         )
 
@@ -74,6 +75,7 @@ class ListingRepository:
             selectinload(Listing.transfer_detail),
             selectinload(Listing.activity_detail),
             selectinload(Listing.media_assets),
+            selectinload(Listing.reviews),
             selectinload(Listing.variants).selectinload(ListingVariant.pricing_rules),
         )
 

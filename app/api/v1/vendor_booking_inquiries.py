@@ -348,6 +348,7 @@ def update_vendor_inquiry_status(
 
     service = BookingInquiryService(db)
     was_approved = inq.status in (InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING)
+    was_cancelled = inq.status == InquiryStatus.CANCELLED
     # One shared path: validates the move, provisions or releases bookings, notifies the guest in-app (FEAT-1, NOTIF-1).
     service.transition_status(inq, target)
     db.refresh(inq)
@@ -358,6 +359,9 @@ def update_vendor_inquiry_status(
     if target in (InquiryStatus.QUOTED, InquiryStatus.CONVERTED_TO_BOOKING) and not was_approved:
         from app.services.inquiry_approval import notify_inquiry_approved_async
         notify_inquiry_approved_async(inq.id)
+    elif target == InquiryStatus.CANCELLED and not was_cancelled:
+        from app.services.ota_lifecycle_service import dispatch_booking_cancelled_emails
+        dispatch_booking_cancelled_emails(db, inq, cancelled_by="partner")
 
     latest_pay_status = service._latest_payment_status(inq.id)
 

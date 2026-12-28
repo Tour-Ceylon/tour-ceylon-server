@@ -21,6 +21,14 @@ def _send_paid_notice_sync(notice) -> None:
                 notice.currency,
                 notice.amount,
             )
+            email_provider.send_vendor_payhere_settlement_receipt_email(
+                vendor_email=notice.customer_email,
+                vendor_name=notice.customer_name,
+                reference=notice.booking_reference,
+                amount=float(notice.amount),
+                currency=notice.currency,
+                order_id=notice.order_id,
+            )
         else:
             email_provider.send_transport_payment_received(notice)
     except Exception:  # an email problem must never undo a payment

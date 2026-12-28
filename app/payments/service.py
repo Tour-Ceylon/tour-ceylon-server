@@ -894,6 +894,32 @@ def handle_notification(
     )
     db.commit()  # payment, booking and audit row land together
 
+    # Auto-reactivate any vendor listings that were auto-suspended for overdue commission
+    if new == PaymentStatus.SUCCEEDED and payment.target_type == TargetType.VENDOR_SETTLEMENT.value and obj is not None:
+        try:
+            from app.services.ota_lifecycle_service import maybe_reactivate_vendor_listings
+
+            maybe_reactivate_vendor_listings(db, obj.vendor_id, settlement_reference=obj.reference)
+        except Exception as react_exc:
+            logger.warning("Auto-reactivation check failed after PayHere settlement %s: %s", payment.order_id, react_exc)
+
+    # Urgent admin email on PayHere chargeback (-3)
+    if new == PaymentStatus.CHARGEDBACK and obj is not None:
+        try:
+            from app.integrations.email_provider import email_provider
+            from app.services.ota_lifecycle_service import _run_bg
+
+            _run_bg(
+                email_provider.send_admin_urgent_payment_alert,
+                event_title="PayHere Chargeback Received",
+                booking_reference=target.reference(obj),
+                amount=float(_two_dp(payment.amount)),
+                currency=payment.currency,
+                details=f"Payment {payment.order_id} was disputed/chargedback by the cardholder. Vendor ledger reversed and inventory released.",
+            )
+        except Exception:
+            pass
+
     if post_cancel_auto_refund and obj is not None and payment.provider_payment_id:
         try:
             provider.refund(
@@ -918,6 +944,20 @@ def handle_notification(
                 status_code="-3",
             )
             db.commit()
+            try:
+                from app.integrations.email_provider import email_provider
+                from app.services.ota_lifecycle_service import _run_bg
+
+                _run_bg(
+                    email_provider.send_admin_urgent_payment_alert,
+                    event_title="Late PayHere Webhook Auto-Refunded",
+                    booking_reference=target.reference(obj),
+                    amount=float(_two_dp(payment.amount)),
+                    currency=payment.currency,
+                    details=f"Payment {payment.order_id} arrived after booking was already cancelled; automatic PayHere refund succeeded.",
+                )
+            except Exception:
+                pass
             return NotifyResult(
                 200,
                 "ok",
@@ -1567,12 +1607,15 @@ def can_view_payment(
     obj = target.load(db, payment.target_id) if target else None
     if obj is None:
         return False
+    expected_email = (target.customer_email(obj) or "").strip().lower()
     if user is not None:
         if getattr(obj, "user_id", None) is not None and obj.user_id == user.id:
             return True
         if getattr(obj, "vendor_id", None) is not None and obj.vendor_id == user.id:
             return True
-    expected_email = (target.customer_email(obj) or "").strip().lower()
+        user_email = (getattr(user, "email", None) or "").strip().lower()
+        if user_email and expected_email and user_email == expected_email:
+            return True
     return bool(email and expected_email) and email.strip().lower() == expected_email
 
 
@@ -1885,6 +1928,7 @@ def admin_sync_payment(
     remote = lookup.status
     target = _TARGETS.get(payment.target_type)
     obj = target.load(db, payment.target_id) if target else None
+    notice: Optional[PaidNotice] = None
 
     if remote is not None and remote != current:
         if current in (PaymentStatus.INITIATED, PaymentStatus.PENDING) or (
@@ -1893,12 +1937,14 @@ def admin_sync_payment(
         ):
             payment.status = remote.value
             changed = True
+            instant_confirmed = False
             if remote == PaymentStatus.SUCCEEDED:
                 payment.captured_at = payment.captured_at or _now()
                 if obj is not None and target is not None:
                     if payment.target_type == TargetType.BOOKING_INQUIRY.value and obj.status != InquiryStatus.CANCELLED:
                         if pricing.is_instant_confirmation_cart(db, obj.cart_items) and obj.status not in APPROVED_INQUIRY_STATUSES:
                             obj.status = InquiryStatus.CONVERTED_TO_BOOKING
+                            instant_confirmed = True
                             db.add(obj)
                             db.flush()
                             try:
@@ -1922,6 +1968,11 @@ def admin_sync_payment(
                         except Exception as ledger_exc:
                             logger.error("Sync ledger recording failed for %s: %s", payment.order_id, ledger_exc)
                     target.apply_status(db, obj, PaymentStatus.SUCCEEDED)
+                    notice = _notice_for(
+                        payment, target, obj, event="paid", instant_confirmed=instant_confirmed
+                    )
+                    if payment.target_type == TargetType.BOOKING_INQUIRY.value:
+                        notice.inquiry_id = str(obj.id)
             elif remote == PaymentStatus.AUTHORIZED:
                 if lookup.authorization_token:
                     payment.authorization_token = lookup.authorization_token
@@ -1929,6 +1980,8 @@ def admin_sync_payment(
                 payment.hold_expires_at = payment.hold_expires_at or (
                     payment.authorized_at + timedelta(hours=settings.PAYMENT_HOLD_SLA_HOURS)
                 )
+                if obj is not None and target is not None:
+                    notice = _notice_for(payment, target, obj, event="held")
 
     db.commit()
     db.refresh(payment)
@@ -1937,6 +1990,7 @@ def admin_sync_payment(
         "provider_found": True,
         "provider_status": remote.value if remote else lookup.status_code,
         "changed": changed,
+        "notice": notice,
         "message": (
             f"Synced with PayHere: status updated to '{payment.status}'."
             if changed

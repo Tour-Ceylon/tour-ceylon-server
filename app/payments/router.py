@@ -10,7 +10,11 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import _decode_and_verify_clerk_token, _resolve_local_user, bearer_scheme, require_role
 from app.config.database import get_db
-from app.core.rate_limit import enforce_payment_link_rate_limit, enforce_payment_notify_rate_limit
+from app.core.rate_limit import (
+    enforce_payment_link_rate_limit,
+    enforce_payment_notify_rate_limit,
+    get_client_ip,
+)
 from app.integrations.email_provider import email_provider
 from app.models.enum import UserRole
 from app.models.user import User
@@ -46,10 +50,7 @@ def get_optional_user(
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    return get_client_ip(request)
 
 
 @router.post("/checkout", response_model=CheckoutResponse)
@@ -140,12 +141,27 @@ def _send_payment_received_task(notice) -> None:
                         detailed = BookingInquiryService(vdb).get_inquiry_by_id(UUID(str(inquiry_id)))
                         if detailed:
                             send_vendor_notification_emails(detailed)
+                        # Also create customer in-app bell notification for confirmed online booking
+                        from app.models.bookingInquiry import BookingInquiry
+                        from app.services.ota_lifecycle_service import create_bell_notification_safe
+                        raw_inq = vdb.get(BookingInquiry, UUID(str(inquiry_id)))
+                        if raw_inq is not None:
+                            create_bell_notification_safe(vdb, raw_inq, "converted_to_booking")
+                            vdb.commit()
                     finally:
                         vdb.close()
                 except Exception:
                     logger.exception("Vendor confirmed-booking email failed for %s", notice.booking_reference)
         elif notice.kind == "vendor_settlement":
             logger.info("Vendor commission settlement %s paid (%s %s)", notice.booking_reference, notice.currency, notice.amount)
+            email_provider.send_vendor_payhere_settlement_receipt_email(
+                vendor_email=notice.customer_email,
+                vendor_name=notice.customer_name,
+                reference=notice.booking_reference,
+                amount=float(notice.amount),
+                currency=notice.currency,
+                order_id=notice.order_id,
+            )
         else:
             email_provider.send_transport_payment_received(notice)
     except Exception:  # an email problem must never affect the webhook
@@ -242,6 +258,16 @@ def _execute_holds_release(
         auto_billed_refs = vendor_finance_service.auto_bill_completed_pay_at_property_bookings(db)
     except Exception as exc:
         logger.warning("Auto-bill Pay-at-Property sweeper error: %s", exc)
+    try:
+        from app.services.ota_lifecycle_service import (
+            enforce_overdue_vendor_commissions,
+            run_booking_lifecycle_email_sweep,
+        )
+
+        enforce_overdue_vendor_commissions(db)
+        run_booking_lifecycle_email_sweep(db)
+    except Exception as exc:
+        logger.warning("OTA lifecycle & commission enforcement sweeper error: %s", exc)
     return HoldReleaseResult(
         released=len(notices),
         references=[n.booking_reference for n in notices],
@@ -250,9 +276,15 @@ def _execute_holds_release(
     )
 
 
+_STATUS_SYNC_COOLDOWN_SECONDS = 10.0
+_STATUS_SYNC_MIN_AGE_SECONDS = 5.0
+_status_sync_last_checked: dict[str, float] = {}
+
+
 @router.get("/{payment_id}/status", response_model=PaymentStatusResponse)
 def get_payment_status(
     payment_id: UUID,
+    background_tasks: BackgroundTasks,
     email: Optional[str] = Query(default=None, description="Customer email, for guest bookings"),
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_optional_user),
@@ -260,6 +292,39 @@ def get_payment_status(
     payment = PaymentRepository(db).get(payment_id)
     if payment is None or not service.can_view_payment(payment, db, user, email):
         raise HTTPException(status_code=404, detail="Payment not found")
+
+    # Resilient fallback: if PayHere's webhook is delayed or dropped (or during local dev
+    # when ngrok rotates), pull the authoritative status directly from PayHere's Retrieval API
+    # once the payment is >= 5s old (throttled to at most once every 10s per payment).
+    if (
+        payment.status in ("initiated", "pending")
+        and settings.PAYHERE_APP_ID
+        and settings.PAYHERE_APP_SECRET
+    ):
+        import time as _time
+        from datetime import datetime as _dt, timezone as _tz
+
+        now_mono = _time.monotonic()
+        key = str(payment.id)
+        last = _status_sync_last_checked.get(key, 0.0)
+        created = payment.created_at
+        if created is not None and created.tzinfo is None:
+            created = created.replace(tzinfo=_tz.utc)
+        age_sec = (_dt.now(_tz.utc) - created).total_seconds() if created else _STATUS_SYNC_MIN_AGE_SECONDS
+
+        if age_sec >= _STATUS_SYNC_MIN_AGE_SECONDS and (now_mono - last) >= _STATUS_SYNC_COOLDOWN_SECONDS:
+            if len(_status_sync_last_checked) > 1000:
+                _status_sync_last_checked.clear()
+            _status_sync_last_checked[key] = now_mono
+            try:
+                sync_res = service.admin_sync_payment(db, payment.id)
+                payment = sync_res["payment"]
+                notice = sync_res.get("notice")
+                if notice is not None:
+                    background_tasks.add_task(_send_payment_received_task, notice)
+            except Exception as sync_exc:
+                logger.warning("Auto PayHere status sync skipped for %s: %s", payment.order_id, sync_exc)
+
     return PaymentStatusResponse(
         payment_id=payment.id,
         order_id=payment.order_id,

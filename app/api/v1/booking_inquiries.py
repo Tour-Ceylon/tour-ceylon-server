@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_current_user, get_db, require_role
 from app.core.logging import logger
-from app.core.rate_limit import enforce_public_booking_rate_limit
+from app.core.rate_limit import enforce_public_booking_rate_limit, get_client_ip
 from app.models.bookingInquiry import BookingInquiry
 from app.models.enum import InquiryStatus, UserRole
 from app.models.transportBooking import TransportBooking
@@ -117,8 +117,7 @@ async def create_booking_inquiry(
     5. Sends confirmation email to customer
     6. Returns inquiry confirmation response
     """
-    client_ip = request.client.host if request.client else "unknown"
-    enforce_public_booking_rate_limit(client_ip)
+    enforce_public_booking_rate_limit(get_client_ip(request))
     try:
         # SEC-4: never log the request body (it contains name, email, phone). Log counts only.
         body = await request.body()
@@ -235,8 +234,7 @@ def create_quote_request(
     db: Session = Depends(get_db),
 ):
     """FLOW-4: a custom-quote request (no cart, no payment). The team follows up by email or phone."""
-    client_ip = request.client.host if request.client else "unknown"
-    enforce_public_booking_rate_limit(client_ip)
+    enforce_public_booking_rate_limit(get_client_ip(request))
     service = get_booking_inquiry_service(db)
     response = service.create_quote_request(data)
     detailed = service.get_inquiry_by_id(response.id)
@@ -300,8 +298,7 @@ def preview_booking_inquiry_cancellation(
     """Preview the exact cancellation refund policy (0%, 50%, 100%) before a guest confirms cancellation."""
     from app.payments import service as payment_service
 
-    client_ip = request.client.host if request.client else "unknown"
-    enforce_public_booking_rate_limit(client_ip)
+    enforce_public_booking_rate_limit(get_client_ip(request))
     inq = (
         db.query(BookingInquiry)
         .filter(BookingInquiry.reference == reference.strip().upper())
@@ -320,8 +317,7 @@ def cancel_booking_inquiry_by_reference(
     db: Session = Depends(get_db)
 ):
     """FLOW-6: the guest cancels their own request. The email used to book must match."""
-    client_ip = request.client.host if request.client else "unknown"
-    enforce_public_booking_rate_limit(client_ip)
+    enforce_public_booking_rate_limit(get_client_ip(request))
     service = get_booking_inquiry_service(db)
     view = service.cancel_for_customer(reference.strip().upper(), body.email)
     if not view:
@@ -456,6 +452,11 @@ def update_inquiry_status(
         if body.status in approved and not was_approved:
             from app.services.inquiry_approval import notify_inquiry_approved_async
             notify_inquiry_approved_async(inquiry_id)
+        elif body.status == InquiryStatus.CANCELLED and existing is not None and existing.status != InquiryStatus.CANCELLED:
+            from app.services.ota_lifecycle_service import dispatch_booking_cancelled_emails
+            refreshed = db.get(BookingInquiry, inquiry_id)
+            if refreshed is not None:
+                dispatch_booking_cancelled_emails(db, refreshed, cancelled_by="admin")
         
         return inquiry
         

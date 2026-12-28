@@ -465,6 +465,12 @@ def record_onsite_collection(
             booking.payment_status = PaymentTransactionStatus.SUCCEEDED
 
     db.commit()
+    if created:
+        try:
+            from app.services.ota_lifecycle_service import notify_vendor_commission_billed
+            notify_vendor_commission_billed(db, inquiry, created)
+        except Exception as exc:
+            logger.warning("Failed to send commission billed notice for %s: %s", inquiry.reference, exc)
     return created
 
 
@@ -1014,6 +1020,12 @@ def review_bank_deposit_settlement(
 
     db.commit()
     db.refresh(settlement)
+    if approve:
+        try:
+            from app.services.ota_lifecycle_service import maybe_reactivate_vendor_listings
+            maybe_reactivate_vendor_listings(db, settlement.vendor_id, settlement_reference=settlement.reference)
+        except Exception as exc:
+            logger.warning("Auto-reactivation check failed after bank slip approval %s: %s", settlement.reference, exc)
     return settlement
 
 
@@ -1284,6 +1296,12 @@ def create_manual_ledger_adjustment(
     db.add(entry)
     db.commit()
     db.refresh(entry)
+    if amt > Decimal("0.00"):
+        try:
+            from app.services.ota_lifecycle_service import maybe_reactivate_vendor_listings
+            maybe_reactivate_vendor_listings(db, vendor_id, settlement_reference=entry.booking_reference or "ADMIN-ADJ")
+        except Exception as exc:
+            logger.warning("Auto-reactivation check failed after manual credit for vendor %s: %s", vendor_id, exc)
     return entry
 
 

@@ -566,6 +566,8 @@ def get_vendor_finance_summary(
         .limit(30)
         .all()
     )
+    from app.services.ota_lifecycle_service import compute_vendor_commission_aging
+
     return {
         "commission_rate_percent": float(finance_svc.get_platform_fee_percent(db)),
         "company_bank_account": _company_bank_account_info(),
@@ -576,6 +578,7 @@ def get_vendor_finance_summary(
             "is_admin_preview": target_user.id != current_user.id,
         },
         "balances": balances,
+        "commission_enforcement": compute_vendor_commission_aging(db, target_user.id),
         "bank_account": _serialize_bank(bank),
         "listing_breakdown": listing_breakdown,
         "ledger": [_serialize_ledger_entry(r, entry_meta.get(r.id)) for r in ledger_rows],
@@ -769,6 +772,20 @@ def submit_bank_deposit_commission_settlement(
         receipt_sha256=body.receipt_sha256,
         notes=body.notes,
     )
+    if current_user.email:
+        from app.integrations.email_provider import email_provider
+        from app.services.ota_lifecycle_service import _run_bg
+
+        _run_bg(
+            email_provider.send_vendor_bank_slip_submitted_emails,
+            vendor_email=current_user.email,
+            vendor_name=current_user.company_name or current_user.full_name or current_user.email,
+            reference=settlement.reference,
+            amount=float(settlement.amount),
+            currency=settlement.currency,
+            bank_reference=settlement.bank_reference or "Uploaded Slip",
+            receipt_url=settlement.receipt_url,
+        )
     return {"settlement": _serialize_settlement(settlement, current_user)}
 
 
@@ -805,6 +822,21 @@ def create_admin_payout(body: AdminCreatePayoutBody, db: Session = Depends(get_d
         notes=body.notes,
     )
     vendor = db.get(User, payout.vendor_id)
+    if vendor and vendor.email:
+        from app.integrations.email_provider import email_provider
+        from app.services.ota_lifecycle_service import _run_bg
+
+        _run_bg(
+            email_provider.send_vendor_payout_paid_email,
+            vendor_email=vendor.email,
+            vendor_name=vendor.company_name or vendor.full_name or vendor.email,
+            payout_reference=payout.reference,
+            amount=float(payout.amount),
+            currency=payout.currency,
+            bank_reference=payout.bank_reference,
+            receipt_url=payout.receipt_url,
+            notes=payout.notes,
+        )
     return {"payout": _serialize_payout(payout, vendor)}
 
 
@@ -866,6 +898,21 @@ def mark_admin_payout_paid(
         notes=body.notes,
     )
     vendor = db.get(User, payout.vendor_id)
+    if vendor and vendor.email:
+        from app.integrations.email_provider import email_provider
+        from app.services.ota_lifecycle_service import _run_bg
+
+        _run_bg(
+            email_provider.send_vendor_payout_paid_email,
+            vendor_email=vendor.email,
+            vendor_name=vendor.company_name or vendor.full_name or vendor.email,
+            payout_reference=payout.reference,
+            amount=float(payout.amount),
+            currency=payout.currency,
+            bank_reference=payout.bank_reference,
+            receipt_url=payout.receipt_url,
+            notes=payout.notes,
+        )
     return {"payout": _serialize_payout(payout, vendor)}
 
 
@@ -879,6 +926,21 @@ def cancel_admin_payout(
     """Cancel a pending/processing payout and unlock the vendor's available balance."""
     payout = finance_svc.cancel_admin_payout(db, payout_id, admin_user, reason=body.reason)
     vendor = db.get(User, payout.vendor_id)
+    if vendor and vendor.email:
+        from app.integrations.email_provider import email_provider
+        from app.services.ota_lifecycle_service import _run_bg
+
+        _run_bg(
+            email_provider.send_vendor_payout_paid_email,
+            vendor_email=vendor.email,
+            vendor_name=vendor.company_name or vendor.full_name or vendor.email,
+            payout_reference=payout.reference,
+            amount=float(payout.amount),
+            currency=payout.currency,
+            bank_reference=payout.bank_reference,
+            receipt_url=payout.receipt_url,
+            notes=payout.notes,
+        )
     return {"payout": _serialize_payout(payout, vendor)}
 
 
@@ -1052,4 +1114,18 @@ def review_admin_settlement(
         notes=body.notes,
     )
     vendor = db.get(User, settlement.vendor_id)
+    if vendor and vendor.email:
+        from app.integrations.email_provider import email_provider
+        from app.services.ota_lifecycle_service import _run_bg
+
+        _run_bg(
+            email_provider.send_vendor_bank_slip_reviewed_email,
+            vendor_email=vendor.email,
+            vendor_name=vendor.company_name or vendor.full_name or vendor.email,
+            reference=settlement.reference,
+            amount=float(settlement.amount),
+            currency=settlement.currency,
+            approved=body.approve,
+            notes=body.notes,
+        )
     return {"settlement": _serialize_settlement(settlement, vendor)}

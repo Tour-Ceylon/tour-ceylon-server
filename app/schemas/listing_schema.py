@@ -609,6 +609,8 @@ class ListingResponse(BaseModel):
     transfer_detail: TransferDetailResponse | None = None
     variants: list[ListingVariantResponse] = Field(default_factory=list)
     from_price: ListingFromPriceResponse | None = None
+    average_rating: float | None = None
+    review_count: int = 0
     cover_image: MediaSummary | None = None
     gallery: list[MediaAssetPublicResponse] = Field(default_factory=list)
     created_at: datetime
