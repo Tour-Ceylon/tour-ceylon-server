@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -9,7 +9,11 @@ class GuestReviewCreate(BaseModel):
     listing_id: UUID
     rating: int = Field(..., ge=1, le=5, description="Star rating from 1 to 5")
     title: Optional[str] = Field(default=None, max_length=140)
-    comment: str = Field(..., min_length=10, max_length=2000, description="Guest review comment")
+    comment: Optional[str] = Field(default=None, max_length=2000, description="Optional guest review comment")
+    category_ratings: Optional[Dict[str, int]] = Field(
+        default=None,
+        description="Optional per-category ratings (1-5), e.g. Staff, Cleanliness, Location, Comfort, Facilities, Value for money",
+    )
     booking_reference: Optional[str] = Field(default=None, max_length=64)
     inquiry_id: Optional[UUID] = None
     booking_id: Optional[UUID] = None
@@ -26,8 +30,31 @@ class GuestReviewCreate(BaseModel):
     @classmethod
     def clean_comment(cls, v):
         if v is None:
-            return ""
-        return str(v).strip()
+            return None
+        s = str(v).strip()
+        return s or None
+
+    @field_validator("category_ratings", mode="before")
+    @classmethod
+    def clean_category_ratings(cls, v):
+        if v is None:
+            return None
+        if not isinstance(v, dict):
+            raise ValueError("category_ratings must be an object mapping category labels to scores (1-5)")
+        cleaned: Dict[str, int] = {}
+        for raw_k, raw_score in v.items():
+            label = str(raw_k or "").strip()[:48]
+            if not label:
+                continue
+            try:
+                score = int(round(float(raw_score)))
+            except (TypeError, ValueError):
+                continue
+            if 1 <= score <= 5:
+                cleaned[label] = score
+            if len(cleaned) >= 10:
+                break
+        return cleaned or None
 
 
 class GuestReviewVendorReply(BaseModel):
@@ -43,9 +70,10 @@ class GuestReviewResponse(BaseModel):
     id: UUID
     listing_id: UUID
     author: str
-    quote: str
+    quote: str = ""
     title: Optional[str] = None
     rating: int = 5
+    category_ratings: Optional[Dict[str, int]] = None
     verified: bool = True
     status: str = "published"
     booking_reference: Optional[str] = None

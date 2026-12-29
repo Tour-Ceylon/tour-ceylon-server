@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, DateTime, Enum, ForeignKey, Integer, String, Text, UUID
+from sqlalchemy import Boolean, Column, DateTime, Enum, ForeignKey, Integer, JSON, String, Text, UUID
 from sqlalchemy.orm import relationship
 
 from app.models.base import Base, TimestampMixin, UUIDMixin
@@ -41,6 +41,7 @@ class Review(Base, UUIDMixin, TimestampMixin):
     rating = Column(Integer, nullable=False)
     title = Column(String, nullable=True)
     comment = Column(Text, nullable=True)
+    category_ratings = Column(JSON, nullable=True)
     reviewer_name = Column(String(140), nullable=True)
     is_verified_booking = Column(Boolean, nullable=False, default=True)
 

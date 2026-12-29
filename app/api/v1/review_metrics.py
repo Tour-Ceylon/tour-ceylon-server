@@ -37,6 +37,7 @@ def create_review_metric(
         )
 
 
+@router.get("/listing/{listing_id}/", response_model=List[ReviewMetricResponse], include_in_schema=False)
 @router.get("/listing/{listing_id}", response_model=List[ReviewMetricResponse])
 async def get_review_metrics_by_listing(listing_id: UUID, request: Request):
     """Get all review metrics for a specific listing (zero-DB on cache HIT)."""
