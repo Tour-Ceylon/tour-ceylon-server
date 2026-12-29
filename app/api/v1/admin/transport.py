@@ -5,6 +5,7 @@ from uuid import UUID
 
 from app.api.v1.admin.drivers import require_driver_admin
 from app.config.database import get_db
+from app.core.cache import invalidate_namespaces
 from app.services.transport_service import TransportService
 from app.schemas.transport_schema import (
     VehicleCategoryCreate,
@@ -35,7 +36,9 @@ async def create_vehicle_category(
     Create a new vehicle category.
     """
     try:
-        return service.create_category(payload.model_dump())
+        created = service.create_category(payload.model_dump())
+        invalidate_namespaces("transport")
+        return created
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -66,6 +69,7 @@ async def update_vehicle_category(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Vehicle category not found"
         )
+    invalidate_namespaces("transport")
     return updated
 
 @router.delete("/categories/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -82,6 +86,7 @@ async def delete_vehicle_category(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Vehicle category not found"
         )
+    invalidate_namespaces("transport")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 # --- Booking Management ---

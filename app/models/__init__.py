@@ -41,6 +41,14 @@ from app.models.vehicleCategory import VehicleCategory
 from app.models.transportRoute import TransportRoute
 from app.models.transportBooking import TransportBooking
 from app.models.user import User
+from app.models.vendor_finance import (
+    NotificationDispatchLog,
+    VendorBankAccount,
+    VendorCommissionSettlement,
+    VendorCommissionSuspension,
+    VendorLedgerEntry,
+    VendorPayout,
+)
 from app.models.wishlist import Wishlist
 
 __all__ = [

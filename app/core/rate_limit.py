@@ -4,7 +4,23 @@ from collections import defaultdict, deque
 from threading import Lock
 from uuid import UUID
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
+
+
+def get_client_ip(request: Request) -> str:
+    """Extract the real client IP behind Cloudflare / Caddy / nginx reverse proxies."""
+    cf_ip = request.headers.get("cf-connecting-ip")
+    if cf_ip and cf_ip.strip():
+        return cf_ip.strip()
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip and real_ip.strip():
+        return real_ip.strip()
+    return request.client.host if request.client else "unknown"
 
 
 class InMemoryRateLimiter:
@@ -89,7 +105,7 @@ def enforce_otp_rate_limit(client_ip: str, email: str) -> None:
     if email_key:
         _otp_limiter.check(
             key=f"otp:email:{email_key}",
-            limit=int(os.getenv("OTP_EMAIL_RATE_LIMIT", "5")),
+            limit=int(os.getenv("OTP_EMAIL_RATE_LIMIT", "8")),
             window_seconds=int(os.getenv("OTP_RATE_WINDOW_SECONDS", "60")),
         )
     _otp_limiter.check(

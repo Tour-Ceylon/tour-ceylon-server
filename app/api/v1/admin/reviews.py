@@ -1,8 +1,4 @@
-"""FEAT-3: guest-review moderation. Lists reviews and sets them published / hidden / pending.
-
-Note: nothing in the customer site creates reviews yet (the old guest-review model was
-removed), so this list stays empty until a submission flow is built.
-"""
+"""FEAT-3: guest-review moderation. Lists verified guest reviews and sets them published / hidden / pending."""
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -11,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import require_role
 from app.config.database import get_db
+from app.core.cache import invalidate_namespaces
 from app.models.enum import ReviewStatus, UserRole
 from app.models.listing import Listing
 from app.models.review import Review
@@ -33,8 +30,14 @@ def _row(review: Review, listing_title: str | None, user_email: str | None) -> d
         "listing_id": str(review.listing_id),
         "listing_title": listing_title,
         "user_email": user_email,
+        "reviewer_name": review.reviewer_name,
+        "booking_reference": review.booking_reference,
         "rating": review.rating,
         "title": review.title,
+        "comment": review.comment,
+        "vendor_reply": review.vendor_reply,
+        "vendor_replied_at": review.vendor_replied_at.isoformat() if review.vendor_replied_at else None,
+        "is_verified_booking": bool(getattr(review, "is_verified_booking", True)),
         "status": review.status.value if hasattr(review.status, "value") else str(review.status),
         "created_at": review.created_at.isoformat() if review.created_at else None,
     }
@@ -67,6 +70,7 @@ def set_review_status(review_id: UUID, body: ReviewStatusBody, db: Session = Dep
     review.status = body.status
     db.commit()
     db.refresh(review)
+    invalidate_namespaces("reviews", "listings")
     listing = db.get(Listing, review.listing_id)
     user = db.get(User, review.user_id)
     return _row(review, listing.title if listing else None, user.email if user else None)

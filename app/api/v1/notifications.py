@@ -17,6 +17,7 @@ from app.services.notification_service import get_notification_service
 router = APIRouter()
 
 
+@router.get("", response_model=ClientNotificationListResponse, include_in_schema=False)
 @router.get("/", response_model=ClientNotificationListResponse)
 def list_my_notifications(
     limit: int = Query(20, ge=1, le=100),

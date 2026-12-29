@@ -28,3 +28,7 @@ boto3==1.45.0
 # File handling
 python-multipart==0.0.20
 imagesize==2.0.1
+
+# Caching & fast JSON serialization
+orjson>=3.10.0
+redis>=5.0.0

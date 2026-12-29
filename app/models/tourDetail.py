@@ -38,6 +38,7 @@ class TourDetail(Base, UUIDMixin, TimestampMixin):
     child_policy = Column(String, nullable=True)
     accessibility_info = Column(String, nullable=True)
     pricing_config = Column(JSON, nullable=True)
+    extra_details = Column(JSON, nullable=True)
 
     listing = relationship("Listing", back_populates="tour_detail")
 

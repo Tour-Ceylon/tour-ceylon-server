@@ -1,4 +1,4 @@
-from sqlalchemy import Column, ForeignKey, UUID, Integer, Date, Float
+from sqlalchemy import Column, ForeignKey, UUID, Integer, Date, Float, String
 from sqlalchemy.orm import relationship
 
 from app.models.base import Base, UUIDMixin
@@ -27,6 +27,8 @@ class BookingItem(Base, UUIDMixin):
     )
 
     travel_date = Column(Date, nullable=False)
+
+    time_slot = Column(String(60), nullable=True)
 
     quantity = Column(Integer, nullable=False)
 

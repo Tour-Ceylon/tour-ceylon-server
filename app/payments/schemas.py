@@ -77,6 +77,17 @@ class HoldReleaseResult(BaseModel):
     auto_billed_references: List[str] = []
 
 
+class AdminPaymentEventItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    provider: str
+    signature_valid: bool
+    status_code: Optional[str] = None
+    raw_payload: Dict[str, object] = {}
+    received_at: datetime
+
+
 class AdminPaymentItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -88,9 +99,25 @@ class AdminPaymentItem(BaseModel):
     amount: Decimal
     currency: str
     status: str
+    payment_mode: str = "charge"
     provider_payment_id: Optional[str] = None
+    hold_expires_at: Optional[datetime] = None
+    authorized_at: Optional[datetime] = None
+    captured_at: Optional[datetime] = None
+    voided_at: Optional[datetime] = None
+    void_reason: Optional[str] = None
+    refunded_amount: Optional[Decimal] = None
+    refunded_at: Optional[datetime] = None
+    refund_reason: Optional[str] = None
+    booking_reference: Optional[str] = None
+    customer_email: Optional[str] = None
+    customer_name: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+
+
+class AdminPaymentDetail(AdminPaymentItem):
+    events: List[AdminPaymentEventItem] = []
 
 
 class AdminPaymentList(BaseModel):
@@ -107,6 +134,26 @@ class AdminPaymentCurrencyTotal(BaseModel):
 
 
 class AdminPaymentSummary(BaseModel):
-    """Money received (status 'succeeded'), per currency."""
+    """Money received (net of partial refunds), refunded, held, and chargedback per currency."""
 
     received: List[AdminPaymentCurrencyTotal]
+    refunded: List[AdminPaymentCurrencyTotal] = []
+    held: List[AdminPaymentCurrencyTotal] = []
+    chargedback: List[AdminPaymentCurrencyTotal] = []
+
+
+class AdminRefundPaymentBody(BaseModel):
+    amount: Optional[Decimal] = None
+    reason: str = "Admin refund"
+
+
+class AdminVoidPaymentBody(BaseModel):
+    reason: str = "Admin voided card hold"
+
+
+class AdminPaymentSyncResult(BaseModel):
+    payment: AdminPaymentDetail
+    provider_found: bool
+    provider_status: Optional[str] = None
+    changed: bool = False
+    message: str = ""

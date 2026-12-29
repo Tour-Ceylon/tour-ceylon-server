@@ -1,11 +1,12 @@
 from datetime import date, datetime, timedelta
 from typing import List, Optional
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, status, Query, Header, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status, Query, Header, BackgroundTasks
 from sqlalchemy.orm import Session
 import math
 
 from app.config.database import get_db
+from app.core.cache import cached_json_response, lazy_db_session
 from app.repositories.booking_repo import BookingRepository
 from app.schemas.booking_schema import (
     BookingCreate,
@@ -182,17 +183,44 @@ def _reject_admin_only_update_fields(
 
 
 @router.get("/availability", response_model=ListingAvailabilityResponse)
-def get_listing_availability(
+async def get_listing_availability(
+    request: Request,
     listing_id: UUID = Query(..., alias="listingId"),
     start_date: date = Query(..., alias="startDate"),
     end_date: date = Query(..., alias="endDate"),
-    db: Session = Depends(get_db),
+    variant_id: Optional[UUID] = Query(None, alias="variantId"),
+    time_slot: Optional[str] = Query(None, alias="timeSlot"),
 ):
-    """Get per-night availability for a listing between start_date and end_date"""
-    service = get_booking_service(db)
-    # Check for expired bank transfer holds first
-    service.release_expired_bank_transfer_holds()
-    return service.get_listing_availability(listing_id, start_date, end_date)
+    """Get per-night/per-day availability for a listing between start_date and end_date.
+
+    Uses a 15-second server-side micro-cache with singleflight stampede coalescing and
+    automatic post-commit invalidation on any booking/inquiry/block/calendar write.
+    HTTP response keeps `Cache-Control: no-store` so browsers/CDNs never serve stale slots,
+    and all booking/checkout writes continue to lock Postgres directly via SELECT ... FOR UPDATE.
+    """
+    cache_key = (
+        f"avail:{listing_id}:{start_date.isoformat()}:{end_date.isoformat()}:"
+        f"{variant_id or ''}:{(time_slot or '').strip()}"
+    )
+
+    def _load() -> ListingAvailabilityResponse:
+        with lazy_db_session(request) as db:
+            service = get_booking_service(db)
+            return service.get_listing_availability(
+                listing_id,
+                start_date,
+                end_date,
+                variant_id=variant_id,
+                time_slot=time_slot,
+            )
+
+    return await cached_json_response(
+        "availability",
+        cache_key,
+        ttl_seconds=15.0,
+        loader=_load,
+        cache_control="no-store",
+    )
 
 
 @router.post("/", response_model=BookingResponse, status_code=status.HTTP_201_CREATED)
@@ -317,21 +345,33 @@ def get_bookings_by_listing(
     listing_id: UUID,
     db: Session = Depends(get_db),
     booking_repo: BookingRepository = Depends(get_booking_repository),
-    _admin: User = Depends(require_role([UserRole.ADMIN])),
+    current_user: User = Depends(require_role([UserRole.ADMIN, UserRole.VENDOR])),
 ):
-    """Get all bookings and inquiries for a specific listing (admin only)"""
+    """Get all bookings and inquiries for a specific listing (admin or owning vendor)"""
+    listing_obj = db.get(Listing, listing_id)
+    if _is_vendor(current_user):
+        owned_ids = _vendor_owned_listing_ids(db, current_user.id)
+        is_owner = (
+            str(listing_id) in owned_ids
+            or (listing_obj is not None and listing_obj.vendor_id == current_user.id)
+        )
+        if not is_owner:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only view bookings for your own listings",
+            )
+
     results = []
 
     # 1. Query relational bookings table
     try:
-        listing_obj = db.get(Listing, listing_id)
         listing_title = listing_obj.title if listing_obj else "Reserved Item"
         bookings = booking_repo.get_by_listing_id(listing_id)
         for b in bookings:
             matching_items = [it for it in (b.booking_items or []) if it.listing_id == listing_id]
             first_item = matching_items[0] if matching_items else None
             title = listing_title
-            slot = "Scheduled"
+            slot = getattr(first_item, "time_slot", None) or "Scheduled"
             passengers = int(first_item.quantity or 1) if first_item else 1
             travel_date = first_item.travel_date.strftime("%Y-%m-%d") if (first_item and first_item.travel_date) else ""
             st_val = b.status.value.upper() if hasattr(b.status, "value") else str(b.status).upper()
@@ -414,9 +454,9 @@ def get_bookings_by_listing(
                 "package": first_item.get("title") or "Safari Game Drive",
                 "date": travel_date,
                 "travel_date": travel_date,
-                "slot": first_item.get("time_slot") or "Morning Drive",
+                "slot": first_item.get("selectedTimeSlot") or first_item.get("selected_time_slot") or first_item.get("time_slot") or "Scheduled",
                 "passengers": inq.number_of_travelers or 1,
-                "price": f"${float(inq.total or inq.subtotal or 0):.2f} {curr_str}",
+                "price": f"{float(inq.total or inq.subtotal or 0):.2f} {curr_str}",
                 "total_amount": float(inq.total or inq.subtotal or 0),
                 "paymentMethod": payment_pref,
                 "payment_method": payment_pref,

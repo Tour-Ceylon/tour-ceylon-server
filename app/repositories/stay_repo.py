@@ -10,6 +10,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.cache import invalidate_listings_cache
 from app.integrations import storage
 from app.models.destination import Destination
 from app.models.enum import (
@@ -36,6 +37,7 @@ from app.models.stay import (
     StayRoomUnit,
 )
 from app.schemas.stay_schema import StayPropertyCreate, StayPropertyUpdate
+from app.services.stay_pricing import compute_effective_stay_room_price
 
 
 class StayRepository:
@@ -79,6 +81,7 @@ class StayRepository:
             self._ensure_listing_projection(db_property)
             assert db_property.listing_id is not None, "stay_property.listing_id should not be None"
             self.db.commit()
+            invalidate_listings_cache()
         except Exception:
             self.db.rollback()
             raise
@@ -154,6 +157,7 @@ class StayRepository:
                 if linked_listing is not None:
                     linked_listing.resubmitted_at = datetime.now(timezone.utc)
             self.db.commit()
+            invalidate_listings_cache()
         except Exception:
             self.db.rollback()
             raise
@@ -267,6 +271,8 @@ class StayRepository:
                             value=self._wrap_amenity_value(amenity_data.get("value")),
                         )
                     )
+                self.db.flush()
+                self.db.expire(db_property, ["amenities"])
 
             if "room_types" in data and data["room_types"] is not None:
                 self._replace_children(db_property, {"room_types": data["room_types"]})
@@ -277,6 +283,7 @@ class StayRepository:
                 if linked_listing is not None:
                     linked_listing.resubmitted_at = datetime.now(timezone.utc)
             self.db.commit()
+            invalidate_listings_cache()
         except Exception:
             self.db.rollback()
             raise
@@ -742,6 +749,7 @@ class StayRepository:
                     self.db.delete(unit)
                 self.db.delete(old_rt)
         self.db.flush()
+        self.db.expire(db_property, ["amenities", "room_types", "room_units"])
 
     def _get_or_create_destination(self, property_record: StayProperty) -> Destination:
         destination_name = (
@@ -807,9 +815,21 @@ class StayRepository:
             for name in amenities
         )
 
+        metadata = property_record.metadata_json or {}
+        house_rules = policies.get("houseRules") if isinstance(policies.get("houseRules"), dict) else {}
+        if policies.get("smokingAllowed") is False or house_rules.get("Smoking") is False:
+            smoking_policy = "Non-smoking property"
+        elif policies.get("smokingAllowed") is True or house_rules.get("Smoking") is True:
+            smoking_policy = "Smoking allowed"
+        else:
+            smoking_policy = "See room details"
+
+        raw_postal = metadata.get("postalCode") or metadata.get("postal_code")
+        postal_code = str(raw_postal).strip() if raw_postal not in (None, "") else None
+
         return {
             "property_type": self._map_property_type(property_record.property_type),
-            "star_rating": self._safe_int((property_record.metadata_json or {}).get("starRating")) or 3,
+            "star_rating": self._safe_int(metadata.get("starRating")),
             "check_in_time": self._parse_time_or_default(check_in_raw, "14:00"),
             "check_out_time": self._parse_time_or_default(check_out_raw, "11:00"),
             "property_name": property_record.name,
@@ -817,6 +837,7 @@ class StayRepository:
             "address_line_1": property_record.address,
             "city": property_record.city,
             "district": property_record.district,
+            "postal_code": postal_code,
             "contact_phone": contact.get("phone"),
             "contact_email": contact.get("email"),
             "website": contact.get("website"),
@@ -830,11 +851,30 @@ class StayRepository:
             "pets_allowed": pets_allowed,
             "child_policy": child_policy,
             "cancellation_policy": cancellation_policy,
-            "smoking_policy": "See room details",
+            "smoking_policy": smoking_policy,
             "extra_bed_policy": None,
             "check_in_notes": None,
             "check_out_notes": None,
         }
+
+    def _is_variant_referenced(self, variant_id: UUID) -> bool:
+        from sqlalchemy.exc import OperationalError
+        from app.models.availabilityCalendar import AvailabilityCalendar
+        from app.models.bookingItem import BookingItem
+        from app.models.listingBlock import ListingBlock
+
+        for model_cls, col in (
+            (BookingItem, BookingItem.variant_id),
+            (ListingBlock, ListingBlock.variant_id),
+            (AvailabilityCalendar, AvailabilityCalendar.variant_id),
+        ):
+            try:
+                with self.db.begin_nested():
+                    if self.db.query(model_cls.id).filter(col == variant_id).first() is not None:
+                        return True
+            except OperationalError:
+                continue
+        return False
 
     def _create_listing_variants(self, listing: Listing, property_record: StayProperty) -> None:
         existing_variants_by_name = {
@@ -859,11 +899,21 @@ class StayRepository:
             valid_room_names = {(rt.name or "").strip().lower() for rt in room_types if rt.name}
             for existing_variant in list(listing.variants or []):
                 if existing_variant.name.strip().lower() not in valid_room_names:
-                    self.db.delete(existing_variant)
+                    if self._is_variant_referenced(existing_variant.id):
+                        existing_variant.is_active = False
+                        existing_variant.is_default = False
+                    else:
+                        self.db.delete(existing_variant)
             self.db.flush()
 
         for index, room_type in enumerate(room_types):
-            amount = float(room_type.base_price or 0)
+            effective_price, _, _ = compute_effective_stay_room_price(
+                room_type.base_price,
+                discounts=getattr(room_type, "discounts", None),
+                rate_plan="standard",
+                policies=property_record.policies,
+            )
+            amount = float(effective_price)
             currency = self._currency_from_room(room_type)
             capacity_max = self._safe_int(room_type.max_guests) or 2
             variant_name = (room_type.name or "Standard Room").strip() or "Standard Room"

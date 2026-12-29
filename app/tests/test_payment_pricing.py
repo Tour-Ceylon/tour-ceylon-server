@@ -299,3 +299,32 @@ def test_payhere_phone_and_address_sanitization():
     assert _sanitize_phone("+94 77 123 4567") == "+94771234567"
     assert _sanitize_phone("076-304-9882") == "0763049882"
     assert _sanitize_phone("") == "0770000000"
+
+
+def test_charge_currency_converts_lkr_cart_to_usd_once(db, monkeypatch):
+    """Guests are charged in USD: the verified LKR total is converted once at the payment boundary."""
+    from app.config.settings import settings
+
+    monkeypatch.setattr(settings, "PAYMENT_CHARGE_CURRENCY", "USD")
+    monkeypatch.setattr(settings, "PAYMENT_LKR_PER_USD", 320)
+    safari = make_listing(db, ListingType.SAFARI, "LKR")
+    jeep = add_variant(db, safari, "Toyota Hilux 4x4", 45000.0, "LKR", booking_unit=BookingUnit.PER_VEHICLE)
+    item = {
+        "listing_id": str(safari.id),
+        "variant_id": str(jeep.id),
+        "booking_unit": "per_vehicle",
+        "title": "Yala Safari",
+        "travel_date": "2027-04-01",
+        "travel_count": 4,
+        "price": 45000,
+        "base_currency": "LKR",
+    }
+    lkr = pricing.price_cart(db, [item])
+    usd = pricing.price_cart_for_charge(db, [item])
+    assert lkr.currency == "LKR" and lkr.amount == Decimal("50400.00")
+    assert usd.currency == "USD"
+    assert usd.amount == Decimal("157.50")  # 50400 / 320
+    assert usd.subtotal + usd.taxes == usd.amount
+
+    monkeypatch.setattr(settings, "PAYMENT_CHARGE_CURRENCY", "LKR")
+    assert pricing.price_cart_for_charge(db, [item]).currency == "LKR"

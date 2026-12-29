@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import io
+import logging
 import mimetypes
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 from urllib.parse import quote
 from uuid import uuid4
 
 from app.config.settings import settings
+
+logger = logging.getLogger("app.storage")
 
 CACHE_CONTROL = "public, max-age=31536000, immutable"
 
@@ -49,18 +53,30 @@ def _get_client():
     except ImportError as exc:  # pragma: no cover
         raise StorageError("boto3 is not installed") from exc
 
+    config_kwargs = {
+        "signature_version": "s3v4",
+        "connect_timeout": 15,
+        "read_timeout": 60,
+        "retries": {"max_attempts": 4, "mode": "standard"},
+        # Required for boto3/botocore >= 1.36 compatibility with Cloudflare R2
+        # (avoids automatic x-amz-checksum-crc32 / streaming checksum rejections).
+        "request_checksum_calculation": "when_required",
+        "response_checksum_validation": "when_required",
+    }
+    try:
+        client_config = Config(**config_kwargs)
+    except TypeError:
+        config_kwargs.pop("request_checksum_calculation", None)
+        config_kwargs.pop("response_checksum_validation", None)
+        client_config = Config(**config_kwargs)
+
     return boto3.client(
         "s3",
         endpoint_url=f"https://{settings.R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
         aws_access_key_id=settings.R2_ACCESS_KEY_ID,
         aws_secret_access_key=settings.R2_SECRET_ACCESS_KEY,
         region_name="auto",
-        config=Config(
-            signature_version="s3v4",
-            connect_timeout=5,
-            read_timeout=30,
-            retries={"max_attempts": 3, "mode": "standard"},
-        ),
+        config=client_config,
     )
 
 
@@ -119,6 +135,29 @@ def build_key(kind: str, owner_id: object, ext: str) -> str:
     return "/".join(part for part in parts if part)
 
 
+def build_finance_slip_key(
+    direction: str,
+    vendor_id: object,
+    ext: str,
+    when: datetime | None = None,
+) -> str:
+    """Key for a bank slip, grouped like a folder tree in R2 (R2 has no real folders; the prefix is the folder).
+
+    - incoming: {prefix}/finance-slips/incoming/{YYYY-MM}/{vendor_id}/{uuid}.{ext}
+      (vendor bank deposit receipts paying commission to Travel Ready Tours)
+    - outgoing: {prefix}/finance-slips/outgoing/{YYYY-MM}/{vendor_id}/{uuid}.{ext}
+      (admin CEFT payout slips proving Travel Ready Tours paid a vendor)
+    """
+    if direction not in ("incoming", "outgoing"):
+        raise ValueError("direction must be 'incoming' or 'outgoing'")
+    month_bucket = (when or datetime.now(timezone.utc)).strftime("%Y-%m")
+    safe_vendor = _UNSAFE_SEGMENT.sub("", str(vendor_id)) or "unknown"
+    safe_ext = _UNSAFE_SEGMENT.sub("", str(ext).strip().lstrip(".").lower()) or "bin"
+    prefix = str(settings.STORAGE_KEY_PREFIX).strip("/")
+    parts = [prefix, "finance-slips", direction, month_bucket, safe_vendor, f"{uuid4().hex}.{safe_ext}"]
+    return "/".join(part for part in parts if part)
+
+
 def put(data: bytes, key: str, content_type: str) -> StoredObject:
     """Upload bytes to R2 and return object metadata."""
 
@@ -137,6 +176,14 @@ def put(data: bytes, key: str, content_type: str) -> StoredObject:
             CacheControl=CACHE_CONTROL,
         )
     except _client_errors() as exc:
+        logger.error(
+            "R2 upload failed (bucket=%s key=%s bytes=%s content_type=%s): %s",
+            settings.R2_BUCKET,
+            key,
+            len(data),
+            content_type,
+            exc,
+        )
         raise StorageError("R2 upload failed") from exc
 
     width = height = None

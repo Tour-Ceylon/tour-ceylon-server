@@ -343,6 +343,11 @@ class StayAvailabilityRoomTypeResponse(BaseModel):
     total_price: Decimal = Field(alias="totalPrice")
     cancellation_info: dict | None = Field(default=None, alias="cancellationInfo")
     max_guests: int | None = Field(default=None, alias="maxGuests")
+    effective_nightly_rate: Decimal | None = Field(default=None, alias="effectiveNightlyRate")
+    discounts: list[dict] = Field(default_factory=list)
+    non_refundable_available: bool = Field(default=False, alias="nonRefundableAvailable")
+    non_refundable_discount_percent: Decimal | None = Field(default=None, alias="nonRefundableDiscountPercent")
+    non_refundable_nightly_rate: Decimal | None = Field(default=None, alias="nonRefundableNightlyRate")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
@@ -367,6 +372,10 @@ class StayAvailabilitySearchResponse(BaseModel):
     property_id: UUID = Field(alias="propertyId")
     check_in_date: date = Field(alias="checkInDate")
     check_out_date: date = Field(alias="checkOutDate")
+    requested_guests: int = Field(default=1, alias="requestedGuests")
+    total_available_units: int = Field(default=0, alias="totalAvailableUnits")
+    total_available_guest_capacity: int = Field(default=0, alias="totalAvailableGuestCapacity")
+    can_accommodate_guests: bool = Field(default=True, alias="canAccommodateGuests")
     room_types: list[StayAvailabilityRoomTypeResponse] = Field(default_factory=list, alias="roomTypes")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)

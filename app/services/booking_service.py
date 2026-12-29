@@ -61,10 +61,93 @@ class BookingService:
             return f"BK-EXP-{base}"
         return f"TC-BKG-{base}"
 
+    def _resolve_variant_daily_capacity(
+        self,
+        listing: Listing,
+        variant: ListingVariant,
+        *,
+        detail_extra: Optional[dict[str, Any]] = None,
+    ) -> int:
+        from sqlalchemy.exc import OperationalError
+
+        unit_val = str(getattr(variant.booking_unit, "value", variant.booking_unit) or "").lower()
+        cap = variant.capacity_max or 10
+        try:
+            if listing.listing_type == ListingType.TOUR:
+                tour_extra = detail_extra
+                if tour_extra is None:
+                    with self.db.begin_nested():
+                        tour_det = getattr(listing, "tour_detail", None)
+                    tour_extra = getattr(tour_det, "extra_details", None) if tour_det else None
+                max_deps = int((tour_extra or {}).get("maxDeparturesPerDate") or 0) if isinstance(tour_extra, dict) else 0
+                if unit_val == "per_package" or max_deps > 0:
+                    return max_deps if max_deps > 0 else 20
+            elif listing.listing_type == ListingType.SAFARI:
+                ex_det = detail_extra
+                if ex_det is None:
+                    with self.db.begin_nested():
+                        saf_det = getattr(listing, "safari_detail", None)
+                    ex_det = (getattr(saf_det, "extra_details", None) or {}) if saf_det else {}
+                pkgs = ex_det.get("jeepPackages") or ex_det.get("safariPackages") or []
+                matched_pkg = next(
+                    (
+                        p
+                        for p in pkgs
+                        if isinstance(p, dict)
+                        and p.get("name")
+                        and str(p["name"]).lower() in str(variant.name or "").lower()
+                    ),
+                    None,
+                )
+                avail_units = int(matched_pkg.get("availableUnits") or 0) if matched_pkg else 0
+                if unit_val == "per_person":
+                    seats_per_jeep = max(1, int(variant.capacity_max or (matched_pkg.get("maxPassengers") if matched_pkg else 0) or 1))
+                    if avail_units > 0:
+                        return avail_units * seats_per_jeep
+                elif avail_units > 0:
+                    return avail_units
+            elif listing.listing_type in (ListingType.EXPERIENCE, ListingType.ACTIVITY):
+                ex_det = detail_extra
+                if ex_det is None:
+                    with self.db.begin_nested():
+                        act_det = getattr(listing, "activity_detail", None)
+                    ex_det = (getattr(act_det, "extra_details", None) or {}) if act_det else {}
+                pkgs = (ex_det.get("packages") or []) if isinstance(ex_det, dict) else []
+                matched_pkg = next(
+                    (
+                        p
+                        for p in pkgs
+                        if isinstance(p, dict)
+                        and p.get("name")
+                        and str(p["name"]).lower() == str(variant.name or "").lower()
+                    ),
+                    None,
+                )
+                if matched_pkg and int(matched_pkg.get("availableUnits") or 0) > 0:
+                    return int(matched_pkg["availableUnits"])
+        except OperationalError:
+            pass
+        except Exception:
+            pass
+        return max(1, int(cap))
+
+    @staticmethod
+    def _block_applies_to_slot(block_slot: Optional[str], requested_slot: Optional[str]) -> bool:
+        if not block_slot or not str(block_slot).strip():
+            return True
+        if not requested_slot or not str(requested_slot).strip():
+            return False
+        return str(block_slot).strip().lower() == str(requested_slot).strip().lower()
+
     def get_listing_availability(
-        self, listing_id: UUID, start_date: date, end_date: date
+        self,
+        listing_id: UUID,
+        start_date: date,
+        end_date: date,
+        variant_id: Optional[UUID] = None,
+        time_slot: Optional[str] = None,
     ) -> ListingAvailabilityResponse:
-        """Query real-time per-night availability for a listing between start_date and end_date."""
+        """Query real-time per-night/per-day availability for a listing between start_date and end_date."""
         if end_date < start_date:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -78,36 +161,71 @@ class BookingService:
         if not listing:
             raise HTTPException(status_code=404, detail="Listing not found")
 
+        clean_slot = time_slot.strip() if isinstance(time_slot, str) and time_slot.strip() else None
         nights_list: List[NightlyAvailability] = []
+        variant_availability: Optional[dict[str, Any]] = None
 
         if listing.listing_type in (ListingType.HOTEL, ListingType.STAY):
+            from collections import defaultdict
             from app.services.stay_inventory_service import StayInventoryService
-            inv_service = StayInventoryService(self.db)
-            property_record = inv_service.get_property(listing_id)
-            if property_record:
-                room_type_ids = {rt.id for rt in (property_record.room_types or [])}
-                if room_type_ids:
-                    inv_service.refresh_calendar(property_record.id, room_type_ids, start_date, end_date - timedelta(days=1))
+
+            prop_row = (
+                self.db.query(StayProperty.id)
+                .filter((StayProperty.id == listing_id) | (StayProperty.listing_id == listing_id))
+                .first()
+            )
+            property_id = prop_row[0] if prop_row else None
+            stay_cal_by_date: dict[date, list[StayRoomTypeCalendar]] = defaultdict(list)
+
+            if property_id:
+                # Single batch query for the entire date window (avoids joining all historical stay bookings).
+                cal_rows = (
+                    self.db.query(StayRoomTypeCalendar)
+                    .filter(
+                        StayRoomTypeCalendar.property_id == property_id,
+                        StayRoomTypeCalendar.stay_date >= start_date,
+                        StayRoomTypeCalendar.stay_date < end_date,
+                    )
+                    .all()
+                )
+                for row in cal_rows:
+                    stay_cal_by_date[row.stay_date].append(row)
+
+                # Only query room_types + trigger calendar backfill when rows are actually missing.
+                expected_nights = (end_date - start_date).days
+                if len(stay_cal_by_date) < expected_nights:
+                    rt_rows = (
+                        self.db.query(StayRoomType.id)
+                        .filter(StayRoomType.property_id == property_id)
+                        .all()
+                    )
+                    room_type_ids = {r[0] for r in rt_rows}
+                    if room_type_ids:
+                        inv_service = StayInventoryService(self.db)
+                        inv_service.refresh_calendar(
+                            property_id, room_type_ids, start_date, end_date - timedelta(days=1)
+                        )
+                        stay_cal_by_date.clear()
+                        cal_rows = (
+                            self.db.query(StayRoomTypeCalendar)
+                            .filter(
+                                StayRoomTypeCalendar.property_id == property_id,
+                                StayRoomTypeCalendar.stay_date >= start_date,
+                                StayRoomTypeCalendar.stay_date < end_date,
+                            )
+                            .all()
+                        )
+                        for row in cal_rows:
+                            stay_cal_by_date[row.stay_date].append(row)
 
             current = start_date
             while current < end_date:
-                if property_record:
-                    # Query aggregate calendar entry across property room types for date
-                    calendar_entries = (
-                        self.db.query(StayRoomTypeCalendar)
-                        .filter(
-                            StayRoomTypeCalendar.property_id == property_record.id,
-                            StayRoomTypeCalendar.stay_date == current,
-                        )
-                        .all()
-                    )
-                    if calendar_entries:
-                        total = sum(e.total_units for e in calendar_entries)
-                        booked = sum(e.booked_units for e in calendar_entries)
-                        blocked = sum(e.blocked_units for e in calendar_entries)
-                        avail = max(sum(e.available_units for e in calendar_entries), 0)
-                    else:
-                        total, booked, blocked, avail = 1, 0, 0, 1
+                calendar_entries = stay_cal_by_date.get(current, [])
+                if calendar_entries:
+                    total = sum(e.total_units for e in calendar_entries)
+                    booked = sum(e.booked_units for e in calendar_entries)
+                    blocked = sum(e.blocked_units for e in calendar_entries)
+                    avail = max(sum(e.available_units for e in calendar_entries), 0)
                 else:
                     total, booked, blocked, avail = 1, 0, 0, 1
 
@@ -125,44 +243,138 @@ class BookingService:
                 )
                 current += timedelta(days=1)
         else:
-            variants = self.db.query(ListingVariant).filter(ListingVariant.listing_id == listing_id).all()
+            from sqlalchemy.exc import OperationalError
+
+            v_query = self.db.query(ListingVariant).filter(
+                ListingVariant.listing_id == listing_id,
+                ListingVariant.is_active.isnot(False),
+            )
+            if variant_id is not None:
+                v_query = v_query.filter(ListingVariant.id == variant_id)
+            variants = v_query.all()
+
             blocks = self.db.query(ListingBlock).filter(
                 ListingBlock.listing_id == listing_id,
                 ListingBlock.start_date <= end_date,
-                ListingBlock.end_date >= start_date
+                ListingBlock.end_date >= start_date,
             ).all()
+
+            # Load category extra_details ONCE instead of once per variant (eliminates N SAVEPOINTs).
+            detail_extra: dict[str, Any] = {}
+            try:
+                if listing.listing_type == ListingType.TOUR:
+                    with self.db.begin_nested():
+                        det = getattr(listing, "tour_detail", None)
+                    detail_extra = (getattr(det, "extra_details", None) or {}) if det else {}
+                elif listing.listing_type == ListingType.SAFARI:
+                    with self.db.begin_nested():
+                        det = getattr(listing, "safari_detail", None)
+                    detail_extra = (getattr(det, "extra_details", None) or {}) if det else {}
+                elif listing.listing_type in (ListingType.EXPERIENCE, ListingType.ACTIVITY):
+                    with self.db.begin_nested():
+                        det = getattr(listing, "activity_detail", None)
+                    detail_extra = (getattr(det, "extra_details", None) or {}) if det else {}
+            except OperationalError:
+                detail_extra = {}
+
+            variant_caps = {
+                v.id: self._resolve_variant_daily_capacity(listing, v, detail_extra=detail_extra)
+                for v in variants
+            }
+            variant_availability = {
+                str(v.id): {
+                    "variantId": str(v.id),
+                    "name": v.name,
+                    "bookingUnit": getattr(v.booking_unit, "value", str(v.booking_unit)),
+                    "dailyCapacity": variant_caps[v.id],
+                    "dates": {},
+                }
+                for v in variants
+            }
+
+            # Single batch query for ALL (variant, date) AvailabilityCalendar rows (eliminates N*M queries!).
+            cal_map: dict[tuple[UUID, date], AvailabilityCalendar] = {}
+            if variants:
+                v_ids = [v.id for v in variants]
+                cal_q = self.db.query(AvailabilityCalendar).filter(
+                    AvailabilityCalendar.variant_id.in_(v_ids),
+                    func.date(AvailabilityCalendar.service_date) >= start_date,
+                    func.date(AvailabilityCalendar.service_date) < end_date,
+                )
+                if clean_slot is not None:
+                    cal_q = cal_q.filter(AvailabilityCalendar.time_slot == clean_slot)
+                else:
+                    cal_q = cal_q.filter(AvailabilityCalendar.time_slot.is_(None))
+                for cal_row in cal_q.all():
+                    svc_d = cal_row.service_date.date() if isinstance(cal_row.service_date, datetime) else cal_row.service_date
+                    cal_map[(cal_row.variant_id, svc_d)] = cal_row
 
             current = start_date
             while current < end_date:
-                is_blocked = any(b.start_date <= current <= b.end_date for b in blocks if not b.variant_id)
-                if is_blocked:
-                    listing_cap = sum(v.capacity_max or 1 for v in variants) if variants else 1
+                date_key = current.isoformat()
+                listing_blocked = any(
+                    b.start_date <= current <= b.end_date
+                    and not b.variant_id
+                    and self._block_applies_to_slot(getattr(b, "time_slot", None), clean_slot)
+                    for b in blocks
+                )
+                if listing_blocked:
+                    listing_cap = sum(variant_caps.values()) if variants else 1
                     total, booked, blocked, avail = listing_cap, 0, listing_cap, 0
+                    for v in variants:
+                        vcap = variant_caps[v.id]
+                        variant_availability[str(v.id)]["dates"][date_key] = {
+                            "total": vcap,
+                            "booked": 0,
+                            "blocked": vcap,
+                            "available": 0,
+                            "status": "BLOCKED",
+                        }
                 else:
                     if not variants:
-                        # Listing has no explicit variants (e.g. tour packages without seeded variants)
                         total, booked, blocked, avail = 1, 0, 0, 1
                     else:
                         total, booked, blocked, avail = 0, 0, 0, 0
                         for variant in variants:
-                            v_is_blocked = any(b.start_date <= current <= b.end_date for b in blocks if b.variant_id == variant.id)
+                            vcap = variant_caps[variant.id]
+                            v_is_blocked = any(
+                                b.start_date <= current <= b.end_date
+                                and b.variant_id == variant.id
+                                and self._block_applies_to_slot(getattr(b, "time_slot", None), clean_slot)
+                                for b in blocks
+                            )
                             if v_is_blocked:
-                                blocked += (variant.capacity_max or 1)
-                                total += (variant.capacity_max or 1)
+                                blocked += vcap
+                                total += vcap
+                                variant_availability[str(variant.id)]["dates"][date_key] = {
+                                    "total": vcap,
+                                    "booked": 0,
+                                    "blocked": vcap,
+                                    "available": 0,
+                                    "status": "BLOCKED",
+                                }
                                 continue
 
-                            avail_cal = self.db.query(AvailabilityCalendar).filter(
-                                AvailabilityCalendar.variant_id == variant.id,
-                                func.date(AvailabilityCalendar.service_date) == current
-                            ).first()
-
+                            avail_cal = cal_map.get((variant.id, current))
                             if avail_cal:
-                                total += avail_cal.total_capacity
-                                booked += avail_cal.reserved_capacity
-                                avail += avail_cal.available_capacity
+                                v_total = avail_cal.total_capacity
+                                v_booked = avail_cal.reserved_capacity
+                                v_avail = max(0, avail_cal.available_capacity)
                             else:
-                                total += (variant.capacity_max or 1)
-                                avail += (variant.capacity_max or 1)
+                                v_total = vcap
+                                v_booked = 0
+                                v_avail = vcap
+
+                            total += v_total
+                            booked += v_booked
+                            avail += v_avail
+                            variant_availability[str(variant.id)]["dates"][date_key] = {
+                                "total": v_total,
+                                "booked": v_booked,
+                                "blocked": 0,
+                                "available": v_avail,
+                                "status": "OPEN" if v_avail > 0 else "SOLD_OUT",
+                            }
 
                 day_status = "OPEN" if avail > 0 else "SOLD_OUT"
                 nights_list.append(
@@ -183,6 +395,7 @@ class BookingService:
             start_date=start_date,
             end_date=end_date,
             nights=nights_list,
+            variant_availability=variant_availability,
         )
 
     @staticmethod

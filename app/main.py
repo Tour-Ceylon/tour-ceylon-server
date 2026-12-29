@@ -154,7 +154,21 @@ app.add_middleware(
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
-# Request timing + correlation ID middleware
+_NO_STORE_PREFIXES = (
+    "/api/v1/payments",
+    "/api/v1/finance",
+    "/api/v1/booking-inquiries",
+    "/api/v1/bookings",
+    "/api/v1/admin",
+    "/api/v1/vendor",
+    "/api/v1/auth",
+    "/api/v1/users",
+    "/api/v1/wishlist",
+    "/api/v1/notifications",
+)
+
+
+# Request timing + correlation ID + sensitive no-store header middleware
 @app.middleware("http")
 async def log_request_time(request: Request, call_next):
     request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
@@ -162,6 +176,10 @@ async def log_request_time(request: Request, call_next):
     response = await call_next(request)
     ms = (time.perf_counter() - start) * 1000
     response.headers["X-Request-ID"] = request_id
+    if "cache-control" not in response.headers and any(
+        request.url.path.startswith(pref) for pref in _NO_STORE_PREFIXES
+    ):
+        response.headers["Cache-Control"] = "no-store"
     request_logger.info(
         "[%s] %s %s %d %.2f ms",
         request_id,
@@ -200,6 +218,24 @@ def _run_hold_sweep_once() -> None:
             logging.info("Released %d abandoned unpaid online inquiry hold(s)", expired_count)
     except Exception as exc:
         logging.warning("Abandoned checkout sweep failed: %s", exc)
+
+    try:
+        from app.services.booking_service import BookingService
+
+        released_bt = BookingService(db).release_expired_bank_transfer_holds()
+        if released_bt:
+            logging.info("Released %d expired bank-transfer booking hold(s)", released_bt)
+    except Exception as exc:
+        logging.warning("Expired bank-transfer hold sweep failed: %s", exc)
+
+    try:
+        from app.services import vendor_finance_service
+
+        auto_billed = vendor_finance_service.auto_bill_completed_pay_at_property_bookings(db)
+        if auto_billed:
+            logging.info("Auto-billed %d completed Pay-at-Property booking(s)", len(auto_billed))
+    except Exception as exc:
+        logging.warning("Auto-bill Pay-at-Property sweep failed: %s", exc)
     finally:
         db.close()
 

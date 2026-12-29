@@ -138,3 +138,48 @@ class VendorCommissionSettlement(Base):
     paid_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow)
+
+
+class NotificationDispatchLog(Base):
+    """Idempotent audit log preventing duplicate scheduled emails (reminders, warnings, pre-arrival, reviews)."""
+
+    __tablename__ = "notification_dispatch_logs"
+    __table_args__ = (
+        UniqueConstraint("event_key", name="ux_notification_dispatch_event_key"),
+    )
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_key = Column(String(180), nullable=False, index=True)
+    event_type = Column(String(60), nullable=False, index=True)
+    recipient_email = Column(String(255), nullable=True)
+    entity_type = Column(String(40), nullable=True)
+    entity_id = Column(String(64), nullable=True, index=True)
+    metadata_json = Column("metadata", _JSON_TYPE, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
+class VendorCommissionSuspension(Base):
+    """Tracks Booking.com-style automatic listing suspension for overdue Pay-at-Property commission.
+
+    Stores the exact listing_ids & stay_property_ids deactivated by the overdue sweeper so
+    auto-reactivation restores ONLY those exact records once the overdue debt is cleared
+    (never accidentally activating drafts or listings manually paused by an admin).
+    """
+
+    __tablename__ = "vendor_commission_suspensions"
+    __table_args__ = (
+        Index("ix_vendor_comm_susp_vendor_status", "vendor_id", "status"),
+    )
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    vendor_id = Column(Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    currency = Column(String(3), nullable=False, default="LKR")
+    overdue_amount = Column(Numeric(12, 2), nullable=False)
+    # active | resolved
+    status = Column(String(20), nullable=False, default="active", index=True)
+    suspended_listing_ids = Column(_JSON_TYPE, nullable=False, default=list)
+    suspended_stay_property_ids = Column(_JSON_TYPE, nullable=False, default=list)
+    reason = Column(Text, nullable=True)
+    suspended_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+    resolved_by_note = Column(String(300), nullable=True)

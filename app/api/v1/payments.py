@@ -52,21 +52,13 @@ def process_booking_refund(
     db: Session = Depends(get_db),
 ):
     """
-    Admin-only endpoint to process booking refunds and record immutable ledger rows (SRV-PAY-02).
+    Legacy manual-only refund endpoint disabled to prevent DB/PayHere/ledger desync.
+    Use POST /api/v1/admin/payments/{payment_id}/refund instead.
     """
-    service = PaymentService(db)
-    tx = service.process_refund(
-        booking_id=refund_data.booking_id,
-        amount=refund_data.amount,
-        reason=refund_data.reason,
-        admin_user_id=current_user.id,
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Legacy /payments/refund endpoint is disabled. Use POST /api/v1/admin/payments/{payment_id}/refund to execute a live PayHere refund and reverse vendor ledger balances.",
     )
-    return {
-        "status": "refunded",
-        "booking_id": refund_data.booking_id,
-        "transaction_id": tx.id,
-        "amount": tx.amount,
-    }
 
 
 @router.get("/transactions/{booking_id}", response_model=List[TransactionResponse])

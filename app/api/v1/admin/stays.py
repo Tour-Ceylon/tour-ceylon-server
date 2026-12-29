@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.config.database import get_db
+from app.core.cache import invalidate_namespaces
 from app.models.enum import UserRole
 from app.models.user import User
 from app.schemas.stay_schema import (
@@ -61,7 +62,9 @@ async def create_room_type(
     service: StayInventoryService = Depends(get_stay_inventory_service),
 ):
     try:
-        return service.create_room_type(property_id, payload)
+        res = service.create_room_type(property_id, payload)
+        invalidate_namespaces("stays", "listings")
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -75,7 +78,9 @@ async def update_room_type(
     service: StayInventoryService = Depends(get_stay_inventory_service),
 ):
     try:
-        return service.update_room_type(property_id, room_type_id, payload)
+        res = service.update_room_type(property_id, room_type_id, payload)
+        invalidate_namespaces("stays", "listings")
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -89,6 +94,7 @@ async def delete_room_type(
 ):
     try:
         service.delete_room_type(property_id, room_type_id)
+        invalidate_namespaces("stays", "listings")
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -101,7 +107,9 @@ async def create_room_unit(
     service: StayInventoryService = Depends(get_stay_inventory_service),
 ):
     try:
-        return service.create_room_unit(property_id, payload)
+        res = service.create_room_unit(property_id, payload)
+        invalidate_namespaces("stays", "listings")
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -115,7 +123,9 @@ async def update_room_unit(
     service: StayInventoryService = Depends(get_stay_inventory_service),
 ):
     try:
-        return service.update_room_unit(property_id, room_unit_id, payload)
+        res = service.update_room_unit(property_id, room_unit_id, payload)
+        invalidate_namespaces("stays", "listings")
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -129,6 +139,7 @@ async def delete_room_unit(
 ):
     try:
         service.delete_room_unit(property_id, room_unit_id)
+        invalidate_namespaces("stays", "listings")
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 

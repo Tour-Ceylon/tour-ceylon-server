@@ -66,6 +66,57 @@ class EmailProvider:
         if not self.smtp_configured:
             logger.warning("SMTP configuration incomplete - email functionality will be disabled")
 
+    def _support_email(self) -> str:
+        return (
+            getattr(settings, "SUPPORT_EMAIL", None)
+            or getattr(settings, "INQUIRY_EMAIL", None)
+            or self.email_from
+            or "info@trt.lk"
+        )
+
+    def _support_phone(self) -> str:
+        return (getattr(settings, "SUPPORT_PHONE", None) or "").strip()
+
+    def _support_contact_line(self) -> str:
+        phone = self._support_phone()
+        email = self._support_email()
+        return f"Email: {email} | Phone: {phone}" if phone else f"Email: {email}"
+
+    def _admin_desk_email(self) -> str:
+        return (getattr(settings, "INQUIRY_EMAIL", None) or self.email_from or "bookings@tourceylon.com").strip()
+
+    def _send_branded_email(
+        self,
+        *,
+        to_email: str,
+        subject: str,
+        overline: str,
+        title: str,
+        plain_body: str,
+        content_html: str,
+        log_label: str = "email",
+    ) -> bool:
+        if not self.smtp_configured:
+            logger.warning("SMTP not configured - skipping %s to %s", log_label, to_email)
+            return False
+        if not to_email or "@" not in str(to_email):
+            logger.warning("Invalid recipient email for %s: %r", log_label, to_email)
+            return False
+        try:
+            msg = MIMEMultipart("alternative")
+            msg["From"] = self.email_from
+            msg["To"] = str(to_email).strip()
+            msg["Subject"] = subject
+            html_body = _build_email_shell(overline=overline, title=title, content_html=content_html)
+            msg.attach(MIMEText(plain_body, "plain"))
+            msg.attach(MIMEText(html_body, "html"))
+            self._send_message_smtp(msg)
+            logger.info("Sent %s to %s", log_label, to_email)
+            return True
+        except Exception as exc:
+            logger.error("Failed to send %s to %s: %s", log_label, to_email, exc)
+            return False
+
     def _send_message_smtp(self, msg) -> None:
         """
         Connects and delivers an email message via SMTP.
@@ -509,26 +560,58 @@ Travel Ready Tours Partner Desk
             cart_summary = ""
             cart_rows = []
             for item in inquiry.cart_items:
+                selected_rooms = getattr(item, "selected_rooms", None) or []
+                is_stay_item = bool(selected_rooms or getattr(item, "travel_date_end", None))
+                nights = 1
                 if getattr(item, 'travel_date_end', None):
+                    t_start_d = item.travel_date.date() if hasattr(item.travel_date, 'date') else None
+                    t_end_d = item.travel_date_end.date() if hasattr(item.travel_date_end, 'date') else None
+                    if t_start_d and t_end_d and t_end_d > t_start_d:
+                        nights = (t_end_d - t_start_d).days
                     t_start = item.travel_date.strftime('%B %d, %Y') if hasattr(item.travel_date, 'strftime') else str(item.travel_date)[:10]
                     t_end = item.travel_date_end.strftime('%B %d, %Y') if hasattr(item.travel_date_end, 'strftime') else str(item.travel_date_end)[:10]
-                    tdate_display = f"{t_start} to {t_end}"
+                    tdate_display = f"{t_start} to {t_end} ({nights} night{'s' if nights != 1 else ''})"
                 elif getattr(item, 'travel_date_raw', None) and " to " in str(item.travel_date_raw):
                     tdate_display = str(item.travel_date_raw)
                 elif hasattr(item.travel_date, 'strftime'):
-                    tdate_display = item.travel_date.strftime('%B %d, %Y at %I:%M %p')
+                    tdate_display = item.travel_date.strftime('%B %d, %Y')
                 else:
                     tdate_display = str(item.travel_date)
 
-                item_subtotal = f"{item.price * item.travel_count:.2f} {item.base_currency}"
-                cart_summary += f"""
+                booking_unit = str(getattr(item, "booking_unit", "") or "").lower()
+                is_flat = is_stay_item or booking_unit in ("per_vehicle", "per_group", "per_package")
+                qty_mult = nights if is_stay_item else (1 if is_flat else max(1, int(item.travel_count or 1)))
+                if booking_unit == "per_vehicle":
+                    qty_mult = max(1, int(getattr(item, "jeep_count", None) or 1))
+                line_amount = float(item.price) * qty_mult
+                addons_total = sum(
+                    float(a.get("price", 0) or 0) * max(1, int(a.get("quantity", 1) or 1))
+                    for a in (getattr(item, "selected_add_ons", None) or [])
+                    if isinstance(a, dict)
+                )
+                line_amount += addons_total
+                cur_label = getattr(item.base_currency, "value", item.base_currency)
+                item_subtotal = f"{line_amount:,.2f} {cur_label}"
+
+                if is_stay_item:
+                    room_label = getattr(item, "variant_name", None) or f"{item.travel_count} room(s)"
+                    guests_label = getattr(item, "passengers", None) or inquiry.number_of_travelers
+                    cart_summary += f"""
 • {item.title}
-  Travel Date: {tdate_display}
-  Travelers: {item.travel_count}
-  Price per person: {item.price} {item.base_currency}
+  Stay Dates: {tdate_display}
+  Rooms: {room_label} ({guests_label} guest(s))
   Subtotal: {item_subtotal}
 """
-                cart_rows.append((item.title, f"Date: {tdate_display} | Travelers: {item.travel_count} | Subtotal: {item_subtotal}"))
+                    cart_rows.append((item.title, f"Dates: {tdate_display} | Rooms: {room_label} | Subtotal: {item_subtotal}"))
+                else:
+                    pax_label = getattr(item, "passengers", None) or item.travel_count
+                    cart_summary += f"""
+• {item.title}
+  Travel Date: {tdate_display}
+  Travelers: {pax_label}
+  Subtotal: {item_subtotal}
+"""
+                    cart_rows.append((item.title, f"Date: {tdate_display} | Travelers: {pax_label} | Subtotal: {item_subtotal}"))
 
             intro_plain = (
                 (
@@ -539,6 +622,12 @@ Travel Ready Tours Partner Desk
                 if is_confirmed
                 else "We have received your inquiry for a customized Sri Lankan travel experience. Our travel team will carefully review your details and contact you soon to discuss your trip and help create a personalized itinerary that matches your interests, budget, and travel preferences."
             )
+            closing_plain = (
+                "Present your booking reference upon arrival. If you need any changes, manage your booking in My Bookings or reply to this email."
+                if is_confirmed
+                else "One of our local destination experts will contact you shortly to understand your travel plans better and guide you through the next steps."
+            )
+            cur_total_label = getattr(inquiry.currency, "value", inquiry.currency)
             plain_body = f"""Dear {customer_full_name},
 
 Thank you for booking with Travel Ready Tours.
@@ -561,16 +650,17 @@ TRAVEL PREFERENCES:
   Number of Travelers: {inquiry.number_of_travelers}
   Special Notes:       {inquiry.special_requests or 'None specified'}
 
-REQUESTED EXPERIENCES:{cart_summary}
+{'CONFIRMED ITEMS' if is_confirmed else 'REQUESTED EXPERIENCES'}:{cart_summary}
 
-TOTAL ESTIMATED: {inquiry.total} {inquiry.currency}
+{'TOTAL (INCL. TAXES)' if is_confirmed else 'TOTAL ESTIMATED'}: {float(inquiry.total):,.2f} {cur_total_label}
 
-One of our local destination experts will contact you shortly to understand your travel plans better and guide you through the next steps.
+{closing_plain}
 
-Thank you for choosing Travel Ready Tours. We look forward to helping you plan a memorable Sri Lankan adventure.
+Thank you for choosing Travel Ready Tours. We look forward to welcoming you in Sri Lanka.
 
 Warm regards,
 Travel Ready Tours Team
+{self._support_contact_line()}
 www.trt.lk
 """
 
@@ -582,13 +672,14 @@ www.trt.lk
             ]
 
             preferences_rows = [
-                ("Inquiry Reference", inquiry.reference),
+                ("Booking Reference" if is_confirmed else "Inquiry Reference", inquiry.reference),
                 ("Number of Travelers", str(inquiry.number_of_travelers)),
                 ("Additional Notes", inquiry.special_requests or "None specified"),
             ]
 
             pricing_rows = [
-                ("Estimated Total", f"{inquiry.total} {inquiry.currency}"),
+                ("Subtotal", f"{float(inquiry.subtotal):,.2f} {cur_total_label}"),
+                ("Total (incl. taxes)" if is_confirmed else "Estimated Total", f"{float(inquiry.total):,.2f} {cur_total_label}"),
             ]
 
             content_html = f"""
@@ -1159,8 +1250,7 @@ IMPORTANT INFORMATION:
 
 NEED HELP?
 If you have any questions or need to modify your booking, please contact us:
-  Email: {self.email_from}
-  Phone: +94 (0) 123-456-789
+  {self._support_contact_line()}
   Reference: {booking.booking_reference}
 
 We look forward to providing you with a comfortable journey across Sri Lanka!
@@ -1320,7 +1410,7 @@ DRIVER INSTRUCTIONS:
 4. If you encounter traffic delays, notify dispatch and the passenger immediately.
 
 For operational support or dispatch queries, contact Travel Ready Tours Operations:
-Email: {self.email_from} | Phone: +94 (0) 123-456-789
+{self._support_contact_line()}
 
 Best regards,
 Travel Ready Tours Dispatch Team
@@ -1376,7 +1466,7 @@ Travel Ready Tours Dispatch Team
 
               <p style="margin:24px 0 0;font-size:14px;line-height:1.8;color:#6b6257;border-top:1px solid #e5dccb;padding-top:16px;">
                 Travel Ready Tours Operations Desk &bull; Driver Dispatch<br />
-                Hotline: +94 (0) 123-456-789 &bull; Email: {self.email_from}
+                {_escape_html(self._support_contact_line())}
               </p>
             """
 
@@ -1964,6 +2054,723 @@ www.trt.lk
         except Exception as e:
             logger.error("Failed to send guest no-show alert for %s: %s", booking_reference, str(e))
             return False
+
+    # ------------------------------------------------------------------
+    # OTA Finance, Commission, Overdue Auto-Suspend & Lifecycle Emails
+    # ------------------------------------------------------------------
+
+    def send_vendor_commission_invoice_email(
+        self,
+        *,
+        vendor_email: str,
+        vendor_name: str,
+        booking_reference: str,
+        commission_amount: float,
+        currency: str,
+        total_owed: float,
+        due_date_str: str,
+        due_days: int = 14,
+    ) -> bool:
+        """Day 0: Notify vendor when Pay-at-Property commission is billed with exact due date."""
+        portal_url = f"{str(settings.ADMIN_APP_URL).rstrip('/')}/finance"
+        safe_name = vendor_name or "Partner"
+        amt_str = f"{commission_amount:,.2f} {currency}"
+        owed_str = f"{total_owed:,.2f} {currency}"
+        plain = (
+            f"Dear {safe_name},\n\n"
+            f"Platform commission of {amt_str} has been billed for completed Pay-at-Property booking {booking_reference}.\n"
+            f"Total Commission Balance Due: {owed_str}\n"
+            f"Settlement Due Date: {due_date_str} ({due_days} days)\n\n"
+            f"You can settle online via PayHere or upload a bank deposit slip inside your Partner Finance Portal:\n{portal_url}\n\n"
+            f"Note: Unpaid commission past {due_days} days may result in temporary automatic listing suspension until settled.\n\n"
+            f"Warm regards,\nTravel Ready Tours Finance Team\n{self._support_contact_line()}"
+        )
+        html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <p style="margin:0 0 18px;font-size:15px;line-height:1.8;">
+            Platform commission has been billed for your completed Pay-at-Property booking <strong>{_escape_html(booking_reference)}</strong>.
+          </p>
+          {_render_table([
+              ("Booking Reference", booking_reference),
+              ("Commission Billed", amt_str),
+              ("Total Commission Due", owed_str),
+              ("Due Date", f"{due_date_str} ({due_days}-day window)"),
+          ])}
+          <p style="margin:20px 0 0;font-size:14px;line-height:1.8;color:#6b6257;">
+            Settle instantly via PayHere or upload a bank deposit receipt in your
+            <a href="{_escape_html(portal_url)}" style="color:#0a1628;font-weight:700;">Partner Finance Portal</a>.
+            Per platform policy, overdue balances past the {due_days}-day due date trigger temporary listing suspension until settled.
+          </p>
+        """
+        return self._send_branded_email(
+            to_email=vendor_email,
+            subject=f"Commission Invoice ({amt_str}) - {booking_reference} | Due {due_date_str}",
+            overline="Travel Ready Tours · Partner Finance",
+            title="Commission Statement Issued",
+            plain_body=plain,
+            content_html=html,
+            log_label=f"vendor commission invoice ({booking_reference})",
+        )
+
+    def send_vendor_commission_reminder_email(
+        self,
+        *,
+        vendor_email: str,
+        vendor_name: str,
+        overdue_amount: float,
+        currency: str,
+        due_date_str: str,
+        days_remaining: int,
+        is_final_warning: bool = False,
+    ) -> bool:
+        """Day 7 friendly reminder or Day 12 (48h) urgent final warning before auto-suspension."""
+        portal_url = f"{str(settings.ADMIN_APP_URL).rstrip('/')}/finance"
+        safe_name = vendor_name or "Partner"
+        amt_str = f"{overdue_amount:,.2f} {currency}"
+        urgency = "FINAL WARNING — 48 Hours Before Listing Suspension" if is_final_warning else "Commission Payment Reminder"
+        banner_bg = "#fef2f2" if is_final_warning else "#fffbeb"
+        banner_border = "#fecaca" if is_final_warning else "#fde68a"
+        banner_fg = "#991b1b" if is_final_warning else "#92400e"
+        lead = (
+            f"Your unpaid platform commission of {amt_str} is due on {due_date_str} ({days_remaining} day(s) remaining). "
+            "If not settled (or if a bank deposit slip is not submitted) by the due date, your active listings will be automatically suspended until payment is received."
+            if is_final_warning
+            else f"Friendly reminder: you have an unpaid platform commission balance of {amt_str} due by {due_date_str} ({days_remaining} day(s) remaining)."
+        )
+        plain = (
+            f"Dear {safe_name},\n\n{lead}\n\n"
+            f"Settle now via PayHere or submit a bank deposit slip:\n{portal_url}\n\n"
+            f"Note: Submitting a bank deposit slip pauses automatic suspension while our team verifies your transfer.\n\n"
+            f"Warm regards,\nTravel Ready Tours Finance Team\n{self._support_contact_line()}"
+        )
+        html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <div style="margin:0 0 20px;padding:16px 18px;background:{banner_bg};border:1px solid {banner_border};border-radius:10px;color:{banner_fg};font-size:14px;line-height:1.7;">
+            <strong>{_escape_html(urgency)}:</strong> {_escape_html(lead)}
+          </div>
+          {_render_table([
+              ("Unpaid Commission Due", amt_str),
+              ("Settlement Due Date", due_date_str),
+              ("Time Remaining", f"{max(0, days_remaining)} day(s)"),
+          ])}
+          <p style="margin:20px 0 0;font-size:14px;line-height:1.8;">
+            <a href="{_escape_html(portal_url)}" style="display:inline-block;padding:12px 22px;background:#0a1628;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Settle Commission Now</a>
+          </p>
+          <p style="margin:14px 0 0;font-size:13px;color:#6b6257;">
+            Already transferred by bank? Upload your bank slip in the portal — automatic suspension is paused while our finance team verifies your slip.
+          </p>
+        """
+        subject = (
+            f"FINAL WARNING: Settle {amt_str} within 48h to avoid listing suspension"
+            if is_final_warning
+            else f"Payment Reminder: {amt_str} commission due by {due_date_str}"
+        )
+        return self._send_branded_email(
+            to_email=vendor_email,
+            subject=subject,
+            overline="Travel Ready Tours · Partner Finance",
+            title=urgency,
+            plain_body=plain,
+            content_html=html,
+            log_label=f"vendor commission {'final warning' if is_final_warning else 'reminder'}",
+        )
+
+    def send_vendor_listings_auto_suspended_email(
+        self,
+        *,
+        vendor_email: str,
+        vendor_name: str,
+        overdue_amount: float,
+        currency: str,
+        suspended_titles: list[str],
+        due_days: int = 14,
+    ) -> bool:
+        """Day 14+: Inform vendor AND admin desk that active listings were auto-suspended."""
+        portal_url = f"{str(settings.ADMIN_APP_URL).rstrip('/')}/finance"
+        safe_name = vendor_name or "Partner"
+        amt_str = f"{overdue_amount:,.2f} {currency}"
+        listing_bullets = "\n".join(f"  - {t}" for t in suspended_titles) or "  - Active published listings"
+        listing_html = "".join(f"<li>{_escape_html(t)}</li>" for t in suspended_titles) or "<li>Active published listings</li>"
+
+        plain = (
+            f"Dear {safe_name},\n\n"
+            f"Because your overdue commission balance of {amt_str} remained unpaid past the {due_days}-day due date, "
+            "your active listings have been temporarily suspended from public search:\n"
+            f"{listing_bullets}\n\n"
+            "How to restore your listings IMMEDIATELY:\n"
+            f"1. Pay via PayHere in your Finance Portal ({portal_url}) — your listings auto-reactivate instantly upon confirmation.\n"
+            "2. Or upload your bank deposit slip — your listings auto-reactivate as soon as finance verifies the transfer.\n\n"
+            f"Existing confirmed guest bookings remain unaffected.\n\n"
+            f"Warm regards,\nTravel Ready Tours Finance Team\n{self._support_contact_line()}"
+        )
+        html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <div style="margin:0 0 18px;padding:16px 18px;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;color:#991b1b;font-size:14px;line-height:1.7;">
+            Your active listings have been <strong>temporarily suspended</strong> because your overdue platform commission of
+            <strong>{_escape_html(amt_str)}</strong> passed the {due_days}-day settlement deadline.
+          </div>
+          <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#0a1628;">Suspended Listings:</p>
+          <ul style="margin:0 0 18px;padding-left:20px;font-size:14px;line-height:1.8;">{listing_html}</ul>
+          <p style="margin:0 0 18px;font-size:14px;line-height:1.8;">
+            <strong>Instant Auto-Reactivation:</strong> Settle via PayHere in your Finance Portal and your listings go live automatically within seconds (or upload a bank deposit slip for fast verification). Existing confirmed guest bookings are unaffected.
+          </p>
+          <p style="margin:0;">
+            <a href="{_escape_html(portal_url)}" style="display:inline-block;padding:12px 22px;background:#0a1628;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Settle &amp; Reactivate Listings</a>
+          </p>
+        """
+        sent_vendor = self._send_branded_email(
+            to_email=vendor_email,
+            subject=f"Action Required: Listings Auto-Suspended (Overdue Commission {amt_str})",
+            overline="Travel Ready Tours · Partner Compliance",
+            title="Listings Temporarily Suspended",
+            plain_body=plain,
+            content_html=html,
+            log_label="vendor auto-suspend notice",
+        )
+        # Notify admin desk too
+        admin_plain = (
+            f"Auto-suspended {len(suspended_titles)} listing(s) for vendor {safe_name} ({vendor_email}) "
+            f"due to overdue commission of {amt_str} (> {due_days} days).\nListings:\n{listing_bullets}"
+        )
+        self._send_branded_email(
+            to_email=self._admin_desk_email(),
+            subject=f"[Auto-Suspended] {safe_name} — Overdue Commission {amt_str}",
+            overline="Travel Ready Tours · Admin Finance Alert",
+            title="Vendor Listings Auto-Suspended",
+            plain_body=admin_plain,
+            content_html=f"<p>{_escape_html(admin_plain)}</p>",
+            log_label="admin auto-suspend alert",
+        )
+        return sent_vendor
+
+    def send_vendor_listings_reactivated_email(
+        self,
+        *,
+        vendor_email: str,
+        vendor_name: str,
+        restored_titles: list[str],
+        settlement_reference: str = "",
+    ) -> bool:
+        """Notify vendor when overdue settlement automatically restores their suspended listings."""
+        safe_name = vendor_name or "Partner"
+        listing_html = "".join(f"<li>{_escape_html(t)}</li>" for t in restored_titles) or "<li>Your previously suspended listings</li>"
+        listing_plain = "\n".join(f"  - {t}" for t in restored_titles) or "  - Your previously suspended listings"
+        ref_line = f" (Settlement Ref: {settlement_reference})" if settlement_reference else ""
+        plain = (
+            f"Dear {safe_name},\n\n"
+            f"Thank you! Your commission balance has been settled{ref_line} and your listings are automatically LIVE again:\n"
+            f"{listing_plain}\n\nWarm regards,\nTravel Ready Tours Finance Team"
+        )
+        html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <div style="margin:0 0 18px;padding:16px 18px;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;color:#065f46;font-size:14px;line-height:1.7;">
+            <strong>Thank you!</strong> Your overdue commission has been settled{_escape_html(ref_line)} and your listings are now <strong>live again</strong> on Travel Ready Tours.
+          </div>
+          <ul style="margin:0 0 18px;padding-left:20px;font-size:14px;line-height:1.8;">{listing_html}</ul>
+        """
+        return self._send_branded_email(
+            to_email=vendor_email,
+            subject="Your Listings Are Live Again — Commission Settled",
+            overline="Travel Ready Tours · Partner Finance",
+            title="Listings Automatically Reactivated",
+            plain_body=plain,
+            content_html=html,
+            log_label="vendor listings reactivated notice",
+        )
+
+    def send_vendor_bank_slip_submitted_emails(
+        self,
+        *,
+        vendor_email: str,
+        vendor_name: str,
+        reference: str,
+        amount: float,
+        currency: str,
+        bank_reference: str,
+        receipt_url: str | None = None,
+    ) -> bool:
+        """Send receipt to Vendor (noting auto-suspend is paused) + verification alert to Admin."""
+        safe_name = vendor_name or "Partner"
+        amt_str = f"{amount:,.2f} {currency}"
+        admin_url = f"{str(settings.ADMIN_APP_URL).rstrip('/')}/finance"
+        v_plain = (
+            f"Dear {safe_name},\n\nWe have received your bank deposit slip for commission settlement {reference} ({amt_str}, Bank Ref: {bank_reference}).\n"
+            "Our finance team will verify your transfer shortly. Automatic listing suspension is paused while your slip is under review.\n\n"
+            "Warm regards,\nTravel Ready Tours Finance Team"
+        )
+        v_html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">
+            We received your bank deposit slip for commission settlement <strong>{_escape_html(reference)}</strong>.
+            Automatic listing suspension is paused while our finance team verifies your transfer.
+          </p>
+          {_render_table([
+              ("Settlement Reference", reference),
+              ("Amount Submitted", amt_str),
+              ("Bank Reference", bank_reference),
+              ("Status", "Pending Finance Verification"),
+          ])}
+        """
+        ok_vendor = self._send_branded_email(
+            to_email=vendor_email,
+            subject=f"Bank Deposit Slip Received ({amt_str}) - {reference}",
+            overline="Travel Ready Tours · Partner Finance",
+            title="Deposit Slip Under Review",
+            plain_body=v_plain,
+            content_html=v_html,
+            log_label=f"vendor bank slip received ({reference})",
+        )
+        slip_row = [("Slip File", receipt_url)] if receipt_url else []
+        a_plain = (
+            f"Partner {safe_name} ({vendor_email}) uploaded a commission bank deposit slip for verification.\n"
+            f"Reference: {reference}\nAmount: {amt_str}\nBank Ref: {bank_reference}\nReview in Admin Finance: {admin_url}"
+        )
+        a_html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">
+            Partner <strong>{_escape_html(safe_name)}</strong> ({_escape_html(vendor_email)}) submitted a bank deposit slip for verification.
+          </p>
+          {_render_table([
+              ("Settlement Reference", reference),
+              ("Amount", amt_str),
+              ("Bank Reference", bank_reference),
+              *slip_row,
+          ])}
+          <p style="margin:20px 0 0;"><a href="{_escape_html(admin_url)}" style="color:#0a1628;font-weight:700;">Review &amp; Verify in Admin Finance</a></p>
+        """
+        self._send_branded_email(
+            to_email=self._admin_desk_email(),
+            subject=f"[Verify Slip] {safe_name} submitted {amt_str} ({reference})",
+            overline="Travel Ready Tours · Admin Finance",
+            title="Commission Bank Slip Pending Review",
+            plain_body=a_plain,
+            content_html=a_html,
+            log_label=f"admin bank slip review alert ({reference})",
+        )
+        return ok_vendor
+
+    def send_vendor_bank_slip_reviewed_email(
+        self,
+        *,
+        vendor_email: str,
+        vendor_name: str,
+        reference: str,
+        amount: float,
+        currency: str,
+        approved: bool,
+        notes: str | None = None,
+    ) -> bool:
+        """Notify vendor when admin approves or rejects their bank deposit commission slip."""
+        safe_name = vendor_name or "Partner"
+        amt_str = f"{amount:,.2f} {currency}"
+        portal_url = f"{str(settings.ADMIN_APP_URL).rstrip('/')}/finance"
+        if approved:
+            plain = (
+                f"Dear {safe_name},\n\nYour bank deposit slip {reference} for {amt_str} has been VERIFIED and credited to your ledger.\n\n"
+                "Warm regards,\nTravel Ready Tours Finance Team"
+            )
+            html = f"""
+              <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+              <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">
+                Your commission bank deposit <strong>{_escape_html(reference)}</strong> has been <strong>verified and credited</strong> to your partner ledger.
+              </p>
+              {_render_table([("Settlement Reference", reference), ("Credited Amount", amt_str), ("Status", "Verified")])}
+            """
+            subj = f"Commission Payment Verified ({amt_str}) - {reference}"
+            title = "Commission Deposit Verified"
+        else:
+            reason = (notes or "Please verify your bank reference/amount and re-upload a clear receipt.").strip()
+            plain = (
+                f"Dear {safe_name},\n\nYour bank deposit slip {reference} ({amt_str}) could not be verified and was rejected.\n"
+                f"Reason: {reason}\n\nPlease upload a corrected slip or pay via PayHere:\n{portal_url}\n\n"
+                "Warm regards,\nTravel Ready Tours Finance Team"
+            )
+            html = f"""
+              <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+              <div style="margin:0 0 18px;padding:16px 18px;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;color:#991b1b;font-size:14px;">
+                Your bank deposit slip <strong>{_escape_html(reference)}</strong> ({_escape_html(amt_str)}) was <strong>not approved</strong>.<br/>
+                <strong>Reason:</strong> {_escape_html(reason)}
+              </div>
+              <p style="margin:0;"><a href="{_escape_html(portal_url)}" style="color:#0a1628;font-weight:700;">Re-upload Slip or Pay Online via PayHere</a></p>
+            """
+            subj = f"Action Required: Bank Slip Rejected - {reference}"
+            title = "Bank Deposit Slip Rejected"
+        return self._send_branded_email(
+            to_email=vendor_email,
+            subject=subj,
+            overline="Travel Ready Tours · Partner Finance",
+            title=title,
+            plain_body=plain,
+            content_html=html,
+            log_label=f"vendor bank slip {'approved' if approved else 'rejected'} ({reference})",
+        )
+
+    def send_vendor_payhere_settlement_receipt_email(
+        self,
+        *,
+        vendor_email: str,
+        vendor_name: str,
+        reference: str,
+        amount: float,
+        currency: str,
+        order_id: str,
+    ) -> bool:
+        """Receipt to vendor + alert to admin when PayHere commission settlement succeeds."""
+        safe_name = vendor_name or "Partner"
+        amt_str = f"{amount:,.2f} {currency}"
+        plain = (
+            f"Dear {safe_name},\n\nWe received your online commission settlement of {amt_str} (Ref: {reference}, PayHere Order: {order_id}). "
+            "Your partner ledger has been credited immediately.\n\nWarm regards,\nTravel Ready Tours Finance Team"
+        )
+        html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">
+            Your online commission payment has been confirmed and credited to your ledger.
+          </p>
+          {_render_table([
+              ("Settlement Reference", reference),
+              ("Amount Paid", amt_str),
+              ("Payment Order ID", order_id),
+              ("Status", "Paid & Credited"),
+          ])}
+        """
+        ok_vendor = self._send_branded_email(
+            to_email=vendor_email,
+            subject=f"Commission Payment Receipt ({amt_str}) - {reference}",
+            overline="Travel Ready Tours · Partner Finance",
+            title="Commission Payment Received",
+            plain_body=plain,
+            content_html=html,
+            log_label=f"vendor payhere settlement receipt ({reference})",
+        )
+        self._send_branded_email(
+            to_email=self._admin_desk_email(),
+            subject=f"[Commission Paid] {safe_name} — {amt_str} ({reference})",
+            overline="Travel Ready Tours · Admin Finance",
+            title="Vendor Commission Settled via PayHere",
+            plain_body=f"Vendor {safe_name} ({vendor_email}) settled {amt_str} online (Ref: {reference}, Order: {order_id}).",
+            content_html=_render_table([
+                ("Partner", f"{safe_name} ({vendor_email})"),
+                ("Reference", reference),
+                ("Amount Paid", amt_str),
+                ("PayHere Order", order_id),
+            ]),
+            log_label=f"admin payhere settlement alert ({reference})",
+        )
+        return ok_vendor
+
+    def send_vendor_payout_paid_email(
+        self,
+        *,
+        vendor_email: str,
+        vendor_name: str,
+        payout_reference: str,
+        amount: float,
+        currency: str,
+        bank_reference: str | None = None,
+        receipt_url: str | None = None,
+        notes: str | None = None,
+    ) -> bool:
+        """Remittance advice to vendor when admin marks a CEFT bank payout as PAID."""
+        safe_name = vendor_name or "Partner"
+        amt_str = f"{amount:,.2f} {currency}"
+        plain = (
+            f"Dear {safe_name},\n\nYour payout of {amt_str} (Ref: {payout_reference}) has been transferred to your registered bank account.\n"
+            + (f"Bank / CEFT Reference: {bank_reference}\n" if bank_reference else "")
+            + (f"Transfer Slip: {receipt_url}\n" if receipt_url else "")
+            + (f"Notes: {notes}\n" if notes else "")
+            + "\nWarm regards,\nTravel Ready Tours Finance Team"
+        )
+        rows = [
+            ("Payout Reference", payout_reference),
+            ("Amount Transferred", amt_str),
+        ]
+        if bank_reference:
+            rows.append(("Bank / CEFT Reference", bank_reference))
+        if notes:
+            rows.append(("Notes", notes))
+        slip_html = (
+            f'<p style="margin:18px 0 0;"><a href="{_escape_html(receipt_url)}" style="display:inline-block;padding:10px 18px;background:#0a1628;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">View / Download Bank Transfer Slip</a></p>'
+            if receipt_url
+            else ""
+        )
+        html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">
+            Your partner payout has been transferred to your registered bank account.
+          </p>
+          {_render_table(rows)}
+          {slip_html}
+        """
+        return self._send_branded_email(
+            to_email=vendor_email,
+            subject=f"Payout Sent ({amt_str}) - {payout_reference}",
+            overline="Travel Ready Tours · Partner Payout",
+            title="Bank Payout Completed",
+            plain_body=plain,
+            content_html=html,
+            log_label=f"vendor payout paid ({payout_reference})",
+        )
+
+    def send_booking_cancelled_emails(
+        self,
+        *,
+        reference: str,
+        customer_email: str,
+        customer_name: str,
+        listing_titles: list[str],
+        cancelled_by: str = "customer",
+        refund_summary: str | None = None,
+        vendor_emails: list[tuple[str, str]] | None = None,
+    ) -> bool:
+        """Notify customer (with refund/penalty summary) AND vendor(s) when a booking is cancelled."""
+        safe_name = customer_name or "Valued Traveler"
+        services = ", ".join(listing_titles) or "Your Travel Ready Tours booking"
+        actor_text = "as requested" if cancelled_by == "customer" else "by our team / partner"
+        refund_line = refund_summary or "If you paid online, any eligible refund will be processed per the cancellation policy (5–10 business days to your card)."
+        c_plain = (
+            f"Dear {safe_name},\n\nYour booking {reference} ({services}) has been cancelled {actor_text}.\n\n"
+            f"{refund_line}\n\nQuestions? Contact us at {self._support_contact_line()}.\n\n"
+            "Warm regards,\nTravel Ready Tours Team"
+        )
+        c_html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">
+            Your booking <strong>{_escape_html(reference)}</strong> ({_escape_html(services)}) has been cancelled {_escape_html(actor_text)}.
+          </p>
+          {_render_table([("Booking Reference", reference), ("Service(s)", services), ("Status", "Cancelled")])}
+          <p style="margin:18px 0 0;font-size:14px;line-height:1.8;color:#6b6257;">{_escape_html(refund_line)}</p>
+        """
+        ok_cust = self._send_branded_email(
+            to_email=customer_email,
+            subject=f"Booking Cancelled - {reference}",
+            overline="Travel Ready Tours · Booking Update",
+            title="Booking Cancelled",
+            plain_body=c_plain,
+            content_html=c_html,
+            log_label=f"customer cancellation ({reference})",
+        )
+        # Immediately alert every affected vendor so they release rooms/jeeps and don't expect the guest!
+        seen: set[str] = set()
+        for v_email, v_name in (vendor_emails or []):
+            clean = (v_email or "").strip().lower()
+            if not clean or clean in seen:
+                continue
+            seen.add(clean)
+            v_plain = (
+                f"Dear {v_name or 'Partner'},\n\nBooking {reference} ({services}) for guest {safe_name} has been CANCELLED ({cancelled_by}).\n"
+                "Reserved inventory has been automatically released back to your calendar.\n\nTravel Ready Tours Operations"
+            )
+            v_html = f"""
+              <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(v_name or 'Partner')},</p>
+              <div style="margin:0 0 16px;padding:14px 16px;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;color:#991b1b;font-size:14px;">
+                Booking <strong>{_escape_html(reference)}</strong> has been <strong>cancelled</strong> ({_escape_html(cancelled_by)}).
+                Your rooms/slots have been automatically released back to your calendar.
+              </div>
+              {_render_table([("Booking Reference", reference), ("Guest", safe_name), ("Service(s)", services)])}
+            """
+            self._send_branded_email(
+                to_email=v_email,
+                subject=f"[Cancelled] Booking {reference} — {services}",
+                overline="Travel Ready Tours · Partner Alert",
+                title="Booking Cancelled",
+                plain_body=v_plain,
+                content_html=v_html,
+                log_label=f"vendor cancellation alert ({reference})",
+            )
+        return ok_cust
+
+    def send_admin_urgent_payment_alert(
+        self,
+        *,
+        event_title: str,
+        booking_reference: str,
+        amount: float,
+        currency: str,
+        details: str,
+    ) -> bool:
+        """Urgent admin desk alert for PayHere chargebacks (-3) or late-webhook auto-refunds."""
+        amt_str = f"{amount:,.2f} {currency}"
+        plain = (
+            f"URGENT PAYMENT ALERT: {event_title}\n"
+            f"Booking Reference: {booking_reference}\nAmount: {amt_str}\nDetails: {details}\n"
+            f"Admin Portal: {str(settings.ADMIN_APP_URL).rstrip('/')}/payments"
+        )
+        html = f"""
+          <div style="margin:0 0 18px;padding:16px 18px;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;color:#991b1b;font-size:14px;">
+            <strong>{_escape_html(event_title)}</strong>
+          </div>
+          {_render_table([
+              ("Booking Reference", booking_reference),
+              ("Amount", amt_str),
+              ("Details", details),
+          ])}
+        """
+        return self._send_branded_email(
+            to_email=self._admin_desk_email(),
+            subject=f"[URGENT] {event_title} — {booking_reference} ({amt_str})",
+            overline="Travel Ready Tours · Payment Risk Alert",
+            title=event_title,
+            plain_body=plain,
+            content_html=html,
+            log_label=f"admin urgent payment alert ({booking_reference})",
+        )
+
+    def send_vendor_listing_moderation_email(
+        self,
+        *,
+        vendor_email: str,
+        vendor_name: str,
+        listing_title: str,
+        new_status: str,
+        reason: str | None = None,
+    ) -> bool:
+        """Notify vendor when admin publishes, rejects, or archives/suspends their listing."""
+        safe_name = vendor_name or "Partner"
+        st = str(new_status or "").upper()
+        portal_url = f"{str(settings.ADMIN_APP_URL).rstrip('/')}/listings"
+        if st == "PUBLISHED":
+            subj = f"Listing Approved & Live: {listing_title}"
+            title = "Your Listing Is Live!"
+            lead = f"Great news — your listing '{listing_title}' has been approved and is now live for travelers to book."
+        elif st == "REJECTED":
+            subj = f"Action Required: Listing Needs Changes — {listing_title}"
+            title = "Listing Needs Updates"
+            lead = f"Your listing '{listing_title}' could not be published yet. Reason: {reason or 'Please review your listing details in the portal.'}"
+        else:
+            subj = f"Listing Status Updated ({st}) — {listing_title}"
+            title = "Listing Status Updated"
+            lead = f"The status of your listing '{listing_title}' was updated to {st}." + (f" Reason: {reason}" if reason else "")
+        plain = f"Dear {safe_name},\n\n{lead}\n\nManage listings: {portal_url}\n\nWarm regards,\nTravel Ready Tours Partner Team"
+        html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <p style="margin:0 0 18px;font-size:15px;line-height:1.8;">{_escape_html(lead)}</p>
+          <p style="margin:0;"><a href="{_escape_html(portal_url)}" style="color:#0a1628;font-weight:700;">Open Partner Portal</a></p>
+        """
+        return self._send_branded_email(
+            to_email=vendor_email,
+            subject=subj,
+            overline="Travel Ready Tours · Partner Portal",
+            title=title,
+            plain_body=plain,
+            content_html=html,
+            log_label=f"vendor listing moderation ({st})",
+        )
+
+    def send_vendor_account_status_email(
+        self,
+        *,
+        vendor_email: str,
+        vendor_name: str,
+        new_status: str,
+    ) -> bool:
+        """Notify partner when their vendor account is approved, rejected, or suspended."""
+        safe_name = vendor_name or "Partner"
+        st = str(new_status or "").lower()
+        portal_url = str(settings.ADMIN_APP_URL).rstrip("/")
+        if st == "approved":
+            subj = "Welcome to Travel Ready Tours — Partner Account Approved!"
+            title = "Partner Account Approved"
+            lead = "Your partner account has been approved! You can now sign in to the Partner Portal to publish listings, manage availability, and receive bookings."
+        elif st == "rejected":
+            subj = "Update on Your Travel Ready Tours Partner Application"
+            title = "Partner Application Update"
+            lead = f"We were unable to approve your partner application at this time. Please contact {self._support_email()} for details."
+        else:
+            subj = f"Partner Account Status Updated: {st.title()}"
+            title = "Partner Account Status Updated"
+            lead = f"Your partner account status has been updated to '{st}'. Contact {self._support_email()} if you have questions."
+        plain = f"Dear {safe_name},\n\n{lead}\n\nPartner Portal: {portal_url}\n\nWarm regards,\nTravel Ready Tours Team"
+        html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <p style="margin:0 0 18px;font-size:15px;line-height:1.8;">{_escape_html(lead)}</p>
+          <p style="margin:0;"><a href="{_escape_html(portal_url)}" style="color:#0a1628;font-weight:700;">Open Partner Portal</a></p>
+        """
+        return self._send_branded_email(
+            to_email=vendor_email,
+            subject=subj,
+            overline="Travel Ready Tours · Partner Onboarding",
+            title=title,
+            plain_body=plain,
+            content_html=html,
+            log_label=f"vendor account status ({st})",
+        )
+
+    def send_pre_arrival_reminder_email(
+        self,
+        *,
+        guest_email: str,
+        guest_name: str,
+        booking_reference: str,
+        service_title: str,
+        start_date_str: str,
+        payment_note: str,
+    ) -> bool:
+        """24–48h before check-in / travel date: Booking.com-style pre-arrival reminder."""
+        safe_name = guest_name or "Valued Traveler"
+        manage_url = f"{str(settings.CLIENT_APP_URL).rstrip('/')}/bookings"
+        plain = (
+            f"Dear {safe_name},\n\nYour upcoming trip is almost here!\n\n"
+            f"Booking Reference: {booking_reference}\nService / Property: {service_title}\nDate: {start_date_str}\nPayment: {payment_note}\n\n"
+            f"View your booking details: {manage_url}\nSupport: {self._support_contact_line()}\n\n"
+            "Have a wonderful trip in Sri Lanka!\nTravel Ready Tours Team"
+        )
+        html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <p style="margin:0 0 18px;font-size:15px;line-height:1.8;">
+            Your upcoming reservation with Travel Ready Tours is almost here! Keep your reference handy upon arrival.
+          </p>
+          {_render_table([
+              ("Booking Reference", booking_reference),
+              ("Property / Experience", service_title),
+              ("Arrival / Start Date", start_date_str),
+              ("Payment Status", payment_note),
+          ])}
+          <p style="margin:20px 0 0;"><a href="{_escape_html(manage_url)}" style="display:inline-block;padding:12px 22px;background:#0a1628;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">View My Booking</a></p>
+        """
+        return self._send_branded_email(
+            to_email=guest_email,
+            subject=f"Upcoming Trip Reminder: {service_title} ({booking_reference})",
+            overline="Travel Ready Tours · Pre-Arrival",
+            title="Your Trip Is Almost Here!",
+            plain_body=plain,
+            content_html=html,
+            log_label=f"pre-arrival reminder ({booking_reference})",
+        )
+
+    def send_post_checkout_review_invite_email(
+        self,
+        *,
+        guest_email: str,
+        guest_name: str,
+        booking_reference: str,
+        service_title: str,
+        listing_id: str | None = None,
+    ) -> bool:
+        """24h after checkout / trip completion: Invite guest to leave a verified review."""
+        safe_name = guest_name or "Valued Traveler"
+        base = str(settings.CLIENT_APP_URL).rstrip("/")
+        review_url = f"{base}/detail/{listing_id}#reviews" if listing_id else f"{base}/account"
+        plain = (
+            f"Dear {safe_name},\n\nWe hope you had a memorable experience with {service_title} (Ref: {booking_reference})!\n\n"
+            f"Could you take 30 seconds to share your feedback and help fellow travelers?\n{review_url}\n\n"
+            "Warm regards,\nTravel Ready Tours Team"
+        )
+        html = f"""
+          <p style="margin:0 0 16px;font-size:15px;line-height:1.8;">Dear {_escape_html(safe_name)},</p>
+          <p style="margin:0 0 18px;font-size:15px;line-height:1.8;">
+            We hope you enjoyed <strong>{_escape_html(service_title)}</strong>! Your honest review helps future travelers and supports our local Sri Lankan partners.
+          </p>
+          <p style="margin:0;"><a href="{_escape_html(review_url)}" style="display:inline-block;padding:12px 22px;background:#0a1628;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Leave a Review</a></p>
+        """
+        return self._send_branded_email(
+            to_email=guest_email,
+            subject=f"How was {service_title}? Share your review ({booking_reference})",
+            overline="Travel Ready Tours · Guest Feedback",
+            title="How Was Your Trip?",
+            plain_body=plain,
+            content_html=html,
+            log_label=f"post-checkout review invite ({booking_reference})",
+        )
 
 
 email_provider = EmailProvider()

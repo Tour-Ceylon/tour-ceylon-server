@@ -132,3 +132,22 @@ def test_cleanup_failure_logs_warning(svc, store, caplog):
     with caplog.at_level("WARNING", logger="app.media"):
         svc._cleanup_uploaded_assets(["pfx/a.png"])
     assert "pfx/a.png" in caplog.text
+
+
+def test_delete_cover_releases_listing_fk_before_deleting_row(svc, store):
+    """listings.cover_media_id references media_assets.id: it must be cleared before the row is deleted."""
+    media = _media("tour-ceylon/listings/1/a", "https://res.cloudinary.com/x/image/upload/v1/a.jpg")
+    media.is_primary = True
+    owner = SimpleNamespace(id=uuid4(), cover_media_id=media.id, cover_image=None, gallery=[])
+    svc._get_owner = lambda *a: owner
+    svc._get_owner_media_or_404 = lambda *a: media
+    svc.media_repo.get_next_cover_candidate.return_value = None
+    order = MagicMock()
+    order.attach_mock(svc.listing_repo.update_cover_media, "update_cover")
+    order.attach_mock(svc.media_repo.delete_media, "delete_row")
+
+    svc.delete_media(MediaOwnerType.LISTING, owner.id, media.id)
+
+    names = [c[0] for c in order.mock_calls]
+    assert names.index("update_cover") < names.index("delete_row")
+    assert order.mock_calls[names.index("update_cover")].args == (owner, None)

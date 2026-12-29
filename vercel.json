@@ -12,6 +12,12 @@
       "dest": "app/main.py"
     }
   ],
+  "crons": [
+    {
+      "path": "/api/v1/payments/holds/release",
+      "schedule": "*/15 * * * *"
+    }
+  ],
   "env": {
     "PYTHONPATH": "$PYTHONPATH:./app"
   }

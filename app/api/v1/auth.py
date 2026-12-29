@@ -15,7 +15,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.config.database import get_db
-from app.core.rate_limit import enforce_otp_rate_limit
+from app.core.rate_limit import enforce_otp_rate_limit, get_client_ip
 from app.models.user import User
 from app.services.email_service import send_verification_otp, verify_otp_code
 from app.services.auth_service import verify_username as verify_username_service
@@ -199,8 +199,7 @@ async def verify_username(
     db: Session = Depends(get_db)
 ):
     """Step 1: Check if user exists in Clerk and local DB"""
-    client_ip = http_request.client.host if http_request.client else "unknown"
-    enforce_otp_rate_limit(client_ip, request.email)
+    enforce_otp_rate_limit(get_client_ip(http_request), request.email)
     try:
         result = await verify_username_service(db, request.email)
         return AuthResponse(**result)
@@ -221,8 +220,7 @@ async def send_verification_code(
     db: Session = Depends(get_db),
 ):
     """Step 2: Send OTP verification code via custom service"""
-    client_ip = http_request.client.host if http_request.client else "unknown"
-    enforce_otp_rate_limit(client_ip, request.email)
+    enforce_otp_rate_limit(get_client_ip(http_request), request.email)
     try:
         result = await send_verification_otp(db, request.email)
         return AuthResponse(**result)
@@ -243,8 +241,7 @@ async def verify_code(
     db: Session = Depends(get_db),
 ):
     """Step 3: Verify the OTP code"""
-    client_ip = http_request.client.host if http_request.client else "unknown"
-    enforce_otp_rate_limit(client_ip, request.email)
+    enforce_otp_rate_limit(get_client_ip(http_request), request.email)
     try:
         result = await verify_otp_code(db, request.email, request.code)
         if result["success"]:

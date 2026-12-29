@@ -2,7 +2,7 @@ from sqlalchemy import Column, DateTime, Enum, Float, ForeignKey, String, Text, 
 from sqlalchemy.orm import foreign, relationship
 
 from app.models.base import Base, SoftDeleteMixin, TimestampMixin, UUIDMixin
-from app.models.enum import CurrencyCode, ListingStatus, ListingType, MediaOwnerType
+from app.models.enum import CurrencyCode, ListingStatus, ListingType, MediaOwnerType, ReviewStatus
 from app.models.media import MediaAsset
 
 
@@ -201,3 +201,28 @@ class Listing(Base, UUIDMixin, TimestampMixin, SoftDeleteMixin):
                 }
 
         return None
+
+    @property
+    def _published_reviews(self) -> list:
+        from sqlalchemy import inspect as sa_inspect
+
+        state = sa_inspect(self)
+        if "reviews" in state.unloaded:
+            return []
+        return [
+            r for r in (self.reviews or [])
+            if getattr(r, "status", None) == ReviewStatus.PUBLISHED
+            or str(getattr(r, "status", "")).lower() == "published"
+        ]
+
+    @property
+    def review_count(self) -> int:
+        return len(self._published_reviews)
+
+    @property
+    def average_rating(self) -> float | None:
+        published = self._published_reviews
+        if not published:
+            return None
+        avg = sum(int(r.rating) for r in published) / len(published)
+        return round(avg, 1)

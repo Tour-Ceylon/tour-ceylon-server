@@ -537,7 +537,7 @@ class AdminDashboardService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 message="Hotel variants must use per_room booking_unit",
             )
-        return {
+        normalized = {
             "name": variant_payload["name"].strip(),
             "booking_unit": booking_unit,
             "capacity_min": variant_payload.get("capacity_min"),
@@ -549,6 +549,9 @@ class AdminDashboardService:
                 "priority": pricing_payload["priority"],
             },
         }
+        if variant_payload.get("id") is not None:
+            normalized["id"] = variant_payload["id"]
+        return normalized
 
     def _normalize_detail_payload(self, detail_key: str, detail_payload: dict) -> dict:
         normalized = dict(detail_payload)
@@ -563,6 +566,8 @@ class AdminDashboardService:
         elif detail_key == "tour_detail":
             if normalized.get("category_id") is not None:
                 normalized["category_id"] = str(normalized["category_id"])
+            if "extraDetails" in normalized and "extra_details" not in normalized:
+                normalized["extra_details"] = normalized.pop("extraDetails")
             normalized["additional_categories"] = list(normalized.get("additional_categories") or [])
             normalized["itinerary"] = list(normalized.get("itinerary") or [])
             normalized["itinerary_highlights"] = list(normalized.get("itinerary_highlights") or [])
@@ -670,7 +675,11 @@ class AdminDashboardService:
             "from_price": listing.from_price,
             "cover_image": listing.cover_image,
             "gallery": listing.gallery,
-            "variants": [self._build_listing_variant_response(variant) for variant in getattr(listing, "variants", []) or []],
+            "variants": [
+                self._build_listing_variant_response(variant)
+                for variant in getattr(listing, "variants", []) or []
+                if getattr(variant, "is_active", True) is not False
+            ],
             "destination": {
                 "id": listing.destination.id,
                 "name": listing.destination.name,
@@ -779,6 +788,7 @@ class AdminDashboardService:
             "child_policy": detail.child_policy,
             "accessibility_info": detail.accessibility_info,
             "pricing_config": detail.pricing_config,
+            "extra_details": detail.extra_details or {},
         }
 
     def _build_safari_detail(self, listing: Listing) -> dict | None:

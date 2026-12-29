@@ -31,6 +31,11 @@ def validate_payment_config() -> None:
             raise RuntimeError(f"PAYMENT_PROVIDER=payhere requires {', '.join(missing)}")
         if settings.PAYHERE_MODE not in ("sandbox", "live"):
             raise RuntimeError("PAYHERE_MODE must be 'sandbox' or 'live'")
+        if settings.ENV == "production":
+            if settings.PAYHERE_MODE == "sandbox":
+                raise RuntimeError("PAYHERE_MODE cannot be 'sandbox' when ENV=production")
+            if settings.PUBLIC_API_URL and not str(settings.PUBLIC_API_URL).strip().lower().startswith("https://"):
+                raise RuntimeError("PUBLIC_API_URL must use https:// when ENV=production")
         if settings.PAYMENT_HOLD_ENABLED and not (settings.PAYHERE_APP_ID and settings.PAYHERE_APP_SECRET):
             raise RuntimeError(
                 "PAYMENT_HOLD_ENABLED=true requires PAYHERE_APP_ID and PAYHERE_APP_SECRET "

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, Enum, ForeignKey, Integer, UUID
+from sqlalchemy import Column, DateTime, Enum, ForeignKey, Integer, String, UUID
 from sqlalchemy.orm import relationship
 
 from app.models.base import Base, UUIDMixin, TimestampMixin
@@ -12,6 +12,8 @@ class AvailabilityCalendar(Base, UUIDMixin, TimestampMixin):
     variant_id = Column(UUID(as_uuid=True), ForeignKey("listing_variants.id"), nullable=False, index=True)
 
     service_date = Column(DateTime(timezone=True), default=datetime.utcnow)
+
+    time_slot = Column(String(60), nullable=True, index=True)
 
     total_capacity = Column(Integer, nullable=False)
 

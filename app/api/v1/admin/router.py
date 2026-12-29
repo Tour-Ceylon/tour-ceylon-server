@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from app.api.v1.admin import (
     addons,
     assignments,
+    cache,
     notifications,
     reviews,
     destinations,
@@ -19,6 +20,7 @@ from app.api.v1.admin import (
 
 router = APIRouter()
 router.include_router(snapshot.router)
+router.include_router(cache.router)
 router.include_router(addons.router)
 router.include_router(assignments.router)
 router.include_router(notifications.router)

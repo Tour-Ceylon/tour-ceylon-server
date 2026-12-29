@@ -64,6 +64,21 @@ class CaptureResult:
     message: str = ""
 
 
+@dataclass(frozen=True)
+class ProviderPaymentLookup:
+    """Result of querying the payment gateway directly for an order's authoritative status."""
+
+    found: bool
+    order_id: str
+    provider_payment_id: Optional[str] = None
+    status: Optional[PaymentStatus] = None
+    status_code: Optional[str] = None
+    amount: Optional[Decimal] = None
+    currency: Optional[str] = None
+    authorization_token: Optional[str] = None
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
 class PaymentProvider(ABC):
     name: str
     # True when the provider can authorise a card now and capture it later.
@@ -83,7 +98,7 @@ class PaymentProvider(ABC):
         """Start a card hold (authorise, do not charge)."""
         raise NotImplementedError("This provider cannot hold cards")
 
-    def capture(self, authorization_token: str, amount: Decimal, note: str = "") -> CaptureResult:
+    def capture(self, authorization_token: str, amount: Decimal, note: str = "", order_id: str = "") -> CaptureResult:
         """Take the money from a card hold. `amount` may be less than the held amount."""
         raise NotImplementedError("This provider cannot hold cards")
 
@@ -91,6 +106,10 @@ class PaymentProvider(ABC):
         """Release a card hold without charging the customer."""
         raise NotImplementedError("This provider cannot hold cards")
 
-    def refund(self, provider_payment_id: str, amount: Decimal):
+    def refund(self, provider_payment_id: str, amount: Decimal, reason: str = ""):
         raise NotImplementedError("Refunds are not implemented for this provider yet")
+
+    def search_payment(self, order_id: str) -> ProviderPaymentLookup:
+        """Query the gateway directly for a payment's status (used for webhook reconciliation)."""
+        raise NotImplementedError("Payment reconciliation lookup is not implemented for this provider")
 

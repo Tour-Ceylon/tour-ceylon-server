@@ -146,6 +146,7 @@ class ListingAvailabilityResponse(BaseModel):
     start_date: date
     end_date: date
     nights: list[NightlyAvailability]
+    variant_availability: dict[str, Any] | None = None
 
 
 class BookingInDB(BookingResponse):

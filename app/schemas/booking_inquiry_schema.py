@@ -25,6 +25,15 @@ class CartItemSchema(BaseModel):
     variant_name: str | None = Field(None, alias="variantName")
     booking_unit: str | None = Field(None, alias="bookingUnit")
     selected_time_slot: str | None = Field(None, alias="selectedTimeSlot")
+    adult_count: int | None = Field(None, ge=0, alias="adultCount")
+    child_count: int | None = Field(None, ge=0, alias="childCount")
+    selected_add_ons: list[dict[str, Any]] | None = Field(None, alias="selectedAddOns")
+    rate_plan: str | None = Field(None, alias="ratePlan")
+    jeep_count: int | None = Field(None, ge=1, alias="jeepCount")
+    passengers: int | None = Field(None, ge=1)
+    room_allocation: dict[str, Any] | None = Field(None, alias="roomAllocation")
+    hotel_tier_id: str | None = Field(None, alias="hotelTierId")
+    hotel_tier_name: str | None = Field(None, alias="hotelTierName")
     vendor_id: str | None = Field(None, alias="vendorId")
     vendor_name: str | None = Field(None, alias="vendorName")
     vendor_email: str | None = Field(None, alias="vendorEmail")
@@ -204,6 +213,14 @@ class PublicCartLine(BaseModel):
     variant_name: str | None = Field(None, alias="variantName")
     passengers: int | None = None
     hotel_tier_id: str | None = Field(None, alias="hotelTierId")
+    hotel_tier_name: str | None = Field(None, alias="hotelTierName")
+    selected_time_slot: str | None = Field(None, alias="selectedTimeSlot")
+    selected_add_ons: list[dict[str, Any]] | None = Field(None, alias="selectedAddOns")
+    adult_count: int | None = Field(None, alias="adultCount")
+    child_count: int | None = Field(None, alias="childCount")
+    rate_plan: str | None = Field(None, alias="ratePlan")
+    room_allocation: dict[str, Any] | None = Field(None, alias="roomAllocation")
+    jeep_count: int | None = Field(None, alias="jeepCount")
 
 
 class BookingInquiryPublicView(BaseModel):
@@ -271,6 +288,7 @@ class BookingInquiryListResponse(BaseModel):
 class BookingInquirySearchParams(BaseModel):
     """Schema for booking inquiry search parameters"""
     email: str | None = None
+    search: str | None = None
     status: InquiryStatus | None = None
     created_from: datetime | None = None
     created_to: datetime | None = None
