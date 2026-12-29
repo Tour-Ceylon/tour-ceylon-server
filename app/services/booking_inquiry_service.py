@@ -230,7 +230,7 @@ class BookingInquiryService:
         """Get all inquiries for a specific email"""
         try:
             db_inquiries = self.repository.get_by_email(email)
-            return [self._convert_to_detailed_response(inquiry) for inquiry in db_inquiries]
+            return self._convert_many_to_detailed_responses(db_inquiries)
             
         except Exception as e:
             logger.error(f"Error retrieving inquiries by email: {str(e)}")
@@ -241,7 +241,7 @@ class BookingInquiryService:
         try:
             inquiries, total_count = self.repository.search(search_params)
             
-            inquiry_responses = [self._convert_to_detailed_response(inquiry) for inquiry in inquiries]
+            inquiry_responses = self._convert_many_to_detailed_responses(inquiries)
             
             total_pages = (total_count + search_params.per_page - 1) // search_params.per_page
             
@@ -480,7 +480,11 @@ class BookingInquiryService:
             total=total,
             currency=db_inquiry.currency,
             paymentMethod=db_inquiry.payment_method,
-            payment_status=self._latest_payment_status(db_inquiry.id),
+            payment_status=(
+                _preloaded_payment_statuses.get(db_inquiry.id)
+                if _preloaded_payment_statuses is not None
+                else self._latest_payment_status(db_inquiry.id)
+            ),
         )
 
     def cancel_for_customer(self, reference: str, email: str) -> Optional[BookingInquiryPublicView]:
@@ -788,7 +792,7 @@ class BookingInquiryService:
                     )
 
 
-    def latest_payment_statuses(self, inquiry_ids: list) -> dict:
+    def latest_payment_statuses(self, inquiry_ids: list, *, inquiries: Optional[list] = None) -> dict:
         """Newest payment status per inquiry id (online Payment, linked Booking, or on-site ledger)."""
         if not inquiry_ids:
             return {}
@@ -796,36 +800,44 @@ class BookingInquiryService:
         try:
             from app.payments.models import Payment
 
-            with self.db.begin_nested():
-                rows = (
-                    self.db.query(Payment.target_id, Payment.status)
-                    .filter(Payment.target_type == "booking_inquiry", Payment.target_id.in_(inquiry_ids))
-                    .order_by(Payment.created_at.asc())
-                    .all()
-                )
+            rows = (
+                self.db.query(Payment.target_id, Payment.status)
+                .filter(Payment.target_type == "booking_inquiry", Payment.target_id.in_(inquiry_ids))
+                .order_by(Payment.created_at.asc())
+                .all()
+            )
             statuses = {target_id: payment_status for target_id, payment_status in rows}  # later rows win
         except Exception as exc:
+            self.db.rollback()
             logger.warning("Could not read payment statuses for inquiries: %s", exc)
 
         remaining_ids = [iid for iid in inquiry_ids if statuses.get(iid) != "succeeded"]
-        if remaining_ids:
+        if remaining_ids and inquiries is not None:
+            linked_remaining = [
+                inq.id for inq in inquiries
+                if inq.id in remaining_ids and getattr(inq, "booking_id", None) is not None
+            ]
+        else:
+            linked_remaining = remaining_ids
+
+        if linked_remaining:
             try:
                 from app.models.booking import Booking
                 from app.models.enum import PaymentTransactionStatus
 
-                with self.db.begin_nested():
-                    paid_booking_rows = (
-                        self.db.query(BookingInquiry.id)
-                        .join(Booking, BookingInquiry.booking_id == Booking.id)
-                        .filter(
-                            BookingInquiry.id.in_(remaining_ids),
-                            Booking.payment_status == PaymentTransactionStatus.SUCCEEDED,
-                        )
-                        .all()
+                paid_booking_rows = (
+                    self.db.query(BookingInquiry.id)
+                    .join(Booking, BookingInquiry.booking_id == Booking.id)
+                    .filter(
+                        BookingInquiry.id.in_(linked_remaining),
+                        Booking.payment_status == PaymentTransactionStatus.SUCCEEDED,
                     )
+                    .all()
+                )
                 for (iid,) in paid_booking_rows:
                     statuses[iid] = "succeeded"
             except Exception as exc:
+                self.db.rollback()
                 logger.debug("Could not read linked booking payment statuses: %s", exc)
 
         remaining_ids = [iid for iid in inquiry_ids if statuses.get(iid) != "succeeded"]
@@ -833,19 +845,19 @@ class BookingInquiryService:
             try:
                 from app.models.vendor_finance import VendorLedgerEntry
 
-                with self.db.begin_nested():
-                    onsite_rows = (
-                        self.db.query(VendorLedgerEntry.source_id)
-                        .filter(
-                            VendorLedgerEntry.source_type == "booking_inquiry",
-                            VendorLedgerEntry.source_id.in_(remaining_ids),
-                            VendorLedgerEntry.entry_type == "onsite_commission_due",
-                        )
-                        .all()
+                onsite_rows = (
+                    self.db.query(VendorLedgerEntry.source_id)
+                    .filter(
+                        VendorLedgerEntry.source_type == "booking_inquiry",
+                        VendorLedgerEntry.source_id.in_(remaining_ids),
+                        VendorLedgerEntry.entry_type == "onsite_commission_due",
                     )
+                    .all()
+                )
                 for (iid,) in onsite_rows:
                     statuses[iid] = "succeeded"
             except Exception as exc:
+                self.db.rollback()
                 logger.debug("Could not read onsite ledger payment statuses: %s", exc)
 
         return statuses
@@ -910,7 +922,92 @@ class BookingInquiryService:
 
         return latest
 
-    def _convert_to_detailed_response(self, db_inquiry: BookingInquiry) -> BookingInquiryDetailed:
+    def _convert_many_to_detailed_responses(
+        self, db_inquiries: list[BookingInquiry]
+    ) -> list[BookingInquiryDetailed]:
+        """Batch-preload listings, stay properties, vendors, and payment statuses so
+        list/search endpoints execute ~6 SQL queries total instead of N*10 queries."""
+        if not db_inquiries:
+            return []
+
+        from uuid import UUID
+        from app.models.listing import Listing
+        from app.models.stay import StayProperty
+        from app.models.user import User
+
+        all_lids: set[UUID] = set()
+        for inq in db_inquiries:
+            for item_data in (inq.cart_items or []):
+                if not isinstance(item_data, dict):
+                    continue
+                raw_lid = item_data.get("listing_id") or item_data.get("listingId")
+                if raw_lid:
+                    try:
+                        all_lids.add(UUID(str(raw_lid)))
+                    except (ValueError, TypeError):
+                        pass
+
+        vendor_id_by_lid: dict[UUID, UUID] = {}
+        users_by_id: dict[UUID, User] = {}
+        if all_lids:
+            listing_rows = (
+                self.db.query(Listing.id, Listing.vendor_id, User)
+                .outerjoin(User, Listing.vendor_id == User.id)
+                .filter(Listing.id.in_(all_lids))
+                .all()
+            )
+            for lid, vid, user_obj in listing_rows:
+                if vid is not None:
+                    vendor_id_by_lid[lid] = vid
+                    if user_obj is not None:
+                        users_by_id[vid] = user_obj
+
+            unresolved_lids = [lid for lid in all_lids if lid not in vendor_id_by_lid]
+            if unresolved_lids:
+                prop_rows = (
+                    self.db.query(StayProperty.id, StayProperty.listing_id, StayProperty.vendor_id, User)
+                    .outerjoin(User, StayProperty.vendor_id == User.id)
+                    .filter(
+                        StayProperty.id.in_(unresolved_lids)
+                        | StayProperty.listing_id.in_(unresolved_lids)
+                    )
+                    .all()
+                )
+                for pid, plid, vid, user_obj in prop_rows:
+                    if vid is None:
+                        continue
+                    if user_obj is not None:
+                        users_by_id[vid] = user_obj
+                    if pid in unresolved_lids and pid not in vendor_id_by_lid:
+                        vendor_id_by_lid[pid] = vid
+                    if plid and plid in unresolved_lids and plid not in vendor_id_by_lid:
+                        vendor_id_by_lid[plid] = vid
+
+        preloaded_vendor_by_lid: dict[UUID, Optional[User]] = {
+            lid: users_by_id.get(vendor_id_by_lid[lid]) if lid in vendor_id_by_lid else None
+            for lid in all_lids
+        }
+        preloaded_payment_statuses = self.latest_payment_statuses(
+            [inq.id for inq in db_inquiries],
+            inquiries=db_inquiries,
+        )
+
+        return [
+            self._convert_to_detailed_response(
+                inq,
+                _preloaded_vendor_by_lid=preloaded_vendor_by_lid,
+                _preloaded_payment_statuses=preloaded_payment_statuses,
+            )
+            for inq in db_inquiries
+        ]
+
+    def _convert_to_detailed_response(
+        self,
+        db_inquiry: BookingInquiry,
+        *,
+        _preloaded_vendor_by_lid: Optional[dict] = None,
+        _preloaded_payment_statuses: Optional[dict] = None,
+    ) -> BookingInquiryDetailed:
         """Convert database model to detailed response schema"""
         from decimal import Decimal
         from uuid import UUID
@@ -952,15 +1049,18 @@ class BookingInquiryService:
                 try:
                     lid_uuid = UUID(str(lid))
                     v_user = None
-                    listing = self.db.query(Listing).filter(Listing.id == lid_uuid).first()
-                    if listing and listing.vendor_id:
-                        v_user = self.db.query(User).filter(User.id == listing.vendor_id).first()
-                    if not v_user:
-                        prop = self.db.query(StayProperty).filter(
-                            (StayProperty.id == lid_uuid) | (StayProperty.listing_id == lid_uuid)
-                        ).first()
-                        if prop and prop.vendor_id:
-                            v_user = self.db.query(User).filter(User.id == prop.vendor_id).first()
+                    if _preloaded_vendor_by_lid is not None and lid_uuid in _preloaded_vendor_by_lid:
+                        v_user = _preloaded_vendor_by_lid[lid_uuid]
+                    else:
+                        listing = self.db.query(Listing).filter(Listing.id == lid_uuid).first()
+                        if listing and listing.vendor_id:
+                            v_user = self.db.query(User).filter(User.id == listing.vendor_id).first()
+                        if not v_user:
+                            prop = self.db.query(StayProperty).filter(
+                                (StayProperty.id == lid_uuid) | (StayProperty.listing_id == lid_uuid)
+                            ).first()
+                            if prop and prop.vendor_id:
+                                v_user = self.db.query(User).filter(User.id == prop.vendor_id).first()
                     
                     if v_user:
                         v_role = v_user.role.value if hasattr(v_user.role, "value") else str(v_user.role or "")
@@ -1021,7 +1121,11 @@ class BookingInquiryService:
             vendor_name=top_vendor_name,
             vendor_email=top_vendor_email,
             vendor_role=top_vendor_role,
-            payment_status=self._latest_payment_status(db_inquiry.id),
+            payment_status=(
+                _preloaded_payment_statuses.get(db_inquiry.id)
+                if _preloaded_payment_statuses is not None
+                else self._latest_payment_status(db_inquiry.id)
+            ),
             booking_id=getattr(db_inquiry, "booking_id", None),
         )
 
