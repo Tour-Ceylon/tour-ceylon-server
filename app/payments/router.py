@@ -8,7 +8,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from html import escape as html_escape
 from sqlalchemy.orm import Session
 
-from app.api.deps import _decode_and_verify_clerk_token, _resolve_local_user, bearer_scheme, require_role
+from app.api.deps import get_optional_user, require_role
 from app.config.database import get_db
 from app.core.rate_limit import (
     enforce_payment_link_rate_limit,
@@ -33,20 +33,6 @@ from app.payments.schemas import (
 logger = logging.getLogger("app.payments")
 
 router = APIRouter()
-
-
-def get_optional_user(
-    credentials=Depends(bearer_scheme),
-    db: Session = Depends(get_db),
-) -> Optional[User]:
-    """Signed-in user if a valid Clerk token is sent, otherwise None (guest)."""
-    if not credentials:
-        return None
-    try:
-        claims = _decode_and_verify_clerk_token(credentials.credentials)
-        return _resolve_local_user(db=db, claims=claims)
-    except HTTPException:
-        return None
 
 
 def _client_ip(request: Request) -> str:

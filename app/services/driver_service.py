@@ -138,37 +138,64 @@ class DriverService:
         items = self.repo.get_vehicle_model_presets()
         return [VehicleModelPresetResponse.model_validate(item) for item in items]
 
-    def signup_driver(self, data: DriverSignupRequest) -> DriverResponse:
-        # Check if email already exists
-        existing_user = self.db.query(User).filter(User.email == data.email).first()
+    def check_signup_account(self, email: str, current_user: Optional[User]) -> Optional[User]:
+        """Return the account that may become a driver, or None when the email is new.
+
+        An existing account is only changed for its own signed-in owner, and
+        admin and vendor accounts are never changed.
+        """
+        matches = (
+            self.db.query(User)
+            .filter(func.lower(User.email) == (email or "").strip().lower())
+            .all()
+        )
+        if not matches:
+            return None
+        if current_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="An account with this email already exists. Please sign in to it to register as a driver.",
+            )
+        owner = next((user for user in matches if user.id == current_user.id), None)
+        if owner is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This email belongs to a different account. Please sign in with that account to register as a driver.",
+            )
+        if owner.role not in (UserRole.TOURIST, UserRole.DRIVER):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This account cannot be registered as a driver. Please use a different email address.",
+            )
+        if owner.role == UserRole.DRIVER and self.repo.get_driver_by_user_id(owner.id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A driver with this email already exists.",
+            )
+        return owner
+
+    def signup_driver(self, data: DriverSignupRequest, current_user: Optional[User] = None) -> DriverResponse:
+        existing_user = self.check_signup_account(data.email, current_user)
         if existing_user:
-            if existing_user.role == UserRole.DRIVER:
-                # If driver record already exists
-                existing_driver = self.repo.get_driver_by_user_id(existing_user.id)
-                if existing_driver:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="A driver with this email already exists.",
-                    )
             user = existing_user
             user.role = UserRole.DRIVER
             user.full_name = data.full_name
             user.business_profile = {"phone": data.phone}
         else:
-            clerk_id = data.clerk_user_id
-            if not clerk_id:
-                try:
-                    from app.core.auth.clerk import create_clerk_user
-                    clerk_id = create_clerk_user(
-                        email=data.email,
-                        password=data.password,
-                        full_name=data.full_name,
-                        role="DRIVER",
-                        vendor_status="pending",
-                        company_name=f"{data.vehicle_make} {data.vehicle_model}".strip() if data.vehicle_make else None,
-                    )
-                except Exception:
-                    pass
+            # Never taken from the request. An existing Clerk login is linked by email at sign-in.
+            clerk_id = None
+            try:
+                from app.core.auth.clerk import create_clerk_user
+                clerk_id = create_clerk_user(
+                    email=data.email,
+                    password=data.password,
+                    full_name=data.full_name,
+                    role="DRIVER",
+                    vendor_status="pending",
+                    company_name=f"{data.vehicle_make} {data.vehicle_model}".strip() if data.vehicle_make else None,
+                )
+            except Exception:
+                pass
 
             user = User(
                 clerk_user_id=clerk_id,

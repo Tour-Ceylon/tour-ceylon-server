@@ -52,7 +52,10 @@ def _signup(monkeypatch, **files):
         def __init__(self, db):
             pass
 
-        def signup_driver(self, payload):
+        def check_signup_account(self, email, current_user):
+            return None
+
+        def signup_driver(self, payload, current_user=None):
             captured["payload"] = payload
             if captured.get("fail"):
                 raise captured["fail"]
@@ -67,12 +70,12 @@ def _signup(monkeypatch, **files):
 def _call_signup(**files):
     kwargs = dict(
         full_name="Nimal", nic_number="1999", email="nimal.s@example.com", phone="+9471",
-        password=None, clerk_user_id=None, country="Sri Lanka", vehicle_model_preset_id=None,
+        password=None, country="Sri Lanka", vehicle_model_preset_id=None,
         vehicle_make="Honda", vehicle_model="Vezel", vehicle_plate_number="CP 1", seats=4,
         luggage_capacities="[]", license_number=None, license_photo_url=None, nic_photo_url=None,
         vehicle_registration_doc_url=None, insurance_doc_url=None, police_clearance_doc_url=None,
         license_photo=None, nic_photo=None, vehicle_registration_doc=None, insurance_doc=None,
-        police_clearance_doc=None, db=MagicMock(),
+        police_clearance_doc=None, db=MagicMock(), current_user=None,
     )
     kwargs.update(files)
     return auth_mod.driver_signup(**kwargs)

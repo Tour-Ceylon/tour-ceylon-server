@@ -19,7 +19,7 @@ from app.core.rate_limit import enforce_otp_rate_limit, get_client_ip
 from app.models.user import User
 from app.services.email_service import send_verification_otp, verify_otp_code
 from app.services.auth_service import verify_username as verify_username_service
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_optional_user
 from app.schemas.user_schema import UserResponse
 
 
@@ -365,7 +365,6 @@ def driver_signup(
     email: str = Form(...),
     phone: str = Form(...),
     password: Optional[str] = Form(None),
-    clerk_user_id: Optional[str] = Form(None),
     country: Optional[str] = Form("Sri Lanka"),
     vehicle_model_preset_id: Optional[str] = Form(None),
     vehicle_make: str = Form(...),
@@ -387,6 +386,7 @@ def driver_signup(
     insurance_doc: Optional[UploadFile] = File(None),
     police_clearance_doc: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_optional_user),
 ):
     """Phase 1 Driver Signup.
 
@@ -396,6 +396,9 @@ def driver_signup(
       and API consumers that pre-host the document themselves).
 
     File uploads take precedence over URL fields when both are provided.
+
+    A login token is optional for a new email address. An email that already
+    has an account needs the login for that account.
     """
     # Parse luggage capacities JSON
     try:
@@ -405,6 +408,9 @@ def driver_signup(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="luggage_capacities must be a valid JSON array.",
         )
+
+    # Refuse before anything is uploaded.
+    DriverService(db).check_signup_account(email, current_user)
 
     # ── Upload any provided files to R2 storage ──────────────────────────────
     owner_segment = _new_owner_segment()
@@ -467,7 +473,6 @@ def driver_signup(
             email=email,
             phone=phone,
             password=password,
-            clerk_user_id=clerk_user_id,
             country=country or "Sri Lanka",
             vehicle_model_preset_id=preset_uuid,
             vehicle_make=vehicle_make,
@@ -484,7 +489,7 @@ def driver_signup(
         )
 
         service = DriverService(db)
-        return service.signup_driver(payload)
+        return service.signup_driver(payload, current_user)
     except Exception:
         # Never delete objects that a committed driver row may reference.
         if uploaded_keys and not _committed_driver_uses_docs(db, uploaded_urls):
