@@ -70,7 +70,7 @@ def _signup(monkeypatch, **files):
 def _call_signup(**files):
     kwargs = dict(
         full_name="Nimal", nic_number="1999", email="nimal.s@example.com", phone="+9471",
-        password=None, country="Sri Lanka", vehicle_model_preset_id=None,
+        country="Sri Lanka", vehicle_model_preset_id=None,
         vehicle_make="Honda", vehicle_model="Vezel", vehicle_plate_number="CP 1", seats=4,
         luggage_capacities="[]", license_number=None, license_photo_url=None, nic_photo_url=None,
         vehicle_registration_doc_url=None, insurance_doc_url=None, police_clearance_doc_url=None,

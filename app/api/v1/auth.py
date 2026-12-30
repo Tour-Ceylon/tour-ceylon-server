@@ -364,7 +364,6 @@ def driver_signup(
     nic_number: str = Form(...),
     email: str = Form(...),
     phone: str = Form(...),
-    password: Optional[str] = Form(None),
     country: Optional[str] = Form("Sri Lanka"),
     vehicle_model_preset_id: Optional[str] = Form(None),
     vehicle_make: str = Form(...),
@@ -397,8 +396,8 @@ def driver_signup(
 
     File uploads take precedence over URL fields when both are provided.
 
-    A login token is optional for a new email address. An email that already
-    has an account needs the login for that account.
+    A login token is required, and ``email`` must be the verified email of the
+    signed-in account.
     """
     # Parse luggage capacities JSON
     try:
@@ -472,7 +471,6 @@ def driver_signup(
             nic_number=nic_number,
             email=email,
             phone=phone,
-            password=password,
             country=country or "Sri Lanka",
             vehicle_model_preset_id=preset_uuid,
             vehicle_make=vehicle_make,

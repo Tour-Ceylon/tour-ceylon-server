@@ -47,7 +47,6 @@ class DriverSignupRequest(BaseModel):
     nic_number: str
     email: EmailStr
     phone: str
-    password: Optional[str] = None
     country: Optional[str] = "Sri Lanka"
 
     # Vehicle Information

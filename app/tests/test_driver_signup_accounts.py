@@ -23,7 +23,7 @@ from app.models.driver import Driver
 from app.models.enum import UserRole
 from app.models.user import User
 
-_REAL_CREATE = clerk.create_clerk_user
+_REAL_LOOKUP = clerk.get_clerk_verified_email
 
 
 @compiles(PGUUID, "sqlite")
@@ -63,14 +63,19 @@ def db():
 @pytest.fixture(autouse=True)
 def clerk_calls(monkeypatch):
     calls = []
-
-    def create(**kwargs):
-        calls.append(kwargs)
-        return "clerk_new"
-
-    monkeypatch.setattr(clerk, "create_clerk_user", create)
-    monkeypatch.setattr(clerk, "find_clerk_user_ids", lambda email: [])
+    monkeypatch.setattr(clerk, "create_clerk_user", lambda **kwargs: calls.append(("create", kwargs)))
+    monkeypatch.setattr(
+        clerk, "sync_user_metadata_to_clerk", lambda **kwargs: calls.append(("sync", kwargs)) or True
+    )
     return calls
+
+
+@pytest.fixture(autouse=True)
+def verified_emails(monkeypatch):
+    """What Clerk holds for each account id."""
+    emails = {}
+    monkeypatch.setattr(clerk, "get_clerk_verified_email", lambda clerk_id: emails.get(clerk_id, ""))
+    return emails
 
 
 def _client(db, signed_in=None):
@@ -82,11 +87,20 @@ def _client(db, signed_in=None):
     return TestClient(app)
 
 
-def _user(db, email, role=UserRole.TOURIST):
-    user = User(email=email, full_name="Original Name", role=role, business_profile={"phone": "111"}, is_active=True)
-    db.add(user)
-    db.commit()
-    return user
+@pytest.fixture
+def make_user(db, verified_emails):
+    def make(email, role=UserRole.TOURIST):
+        clerk_id = f"clerk_{uuid4().hex}"
+        user = User(
+            clerk_user_id=clerk_id, email=email, full_name="Original Name", role=role,
+            business_profile={"phone": "111"}, is_active=True,
+        )
+        db.add(user)
+        db.commit()
+        verified_emails[clerk_id] = email
+        return user
+
+    return make
 
 
 def _form(email, **extra):
@@ -106,27 +120,54 @@ def _signup(db, email, signed_in=None, **extra):
     return _client(db, signed_in).post("/auth/driver/signup", data=_form(email, **extra))
 
 
-def test_existing_account_without_login_returns_401(db):
-    user = _user(db, "rider@example.com")
-    for email in ("rider@example.com", "Rider@Example.com"):
-        response = _signup(db, email)
-        assert response.status_code == 401, response.text
-        assert "sign in" in response.json()["detail"]
+@pytest.mark.parametrize("email", ["rider@example.com", "new@example.com"])
+def test_sign_up_without_login_returns_401(db, make_user, clerk_calls, email):
+    user = make_user("rider@example.com")
+    response = _signup(db, email)
+    assert response.status_code == 401, response.text
+    assert "sign in" in response.json()["detail"]
+    assert clerk_calls == []
     _assert_unchanged(db, user, UserRole.TOURIST)
 
 
-def test_existing_account_with_another_login_returns_409(db):
-    user = _user(db, "rider@example.com")
-    other = _user(db, "other@example.com")
-    response = _signup(db, "rider@example.com", signed_in=other)
+@pytest.mark.parametrize("email", ["rider@example.com", "nobody@example.com"])
+def test_email_of_another_account_returns_409(db, make_user, clerk_calls, email):
+    user = make_user("rider@example.com")
+    other = make_user("other@example.com")
+    response = _signup(db, email, signed_in=other)
     assert response.status_code == 409
-    assert "different account" in response.json()["detail"]
+    assert "signed in to" in response.json()["detail"]
+    assert clerk_calls == []
+    _assert_unchanged(db, user, UserRole.TOURIST)
+    _assert_unchanged(db, other, UserRole.TOURIST)
+
+
+def test_sign_up_uses_the_clerk_email(db, make_user, verified_emails):
+    user = make_user("rider@example.com")
+    verified_emails[user.clerk_user_id] = "real@example.com"
+    assert _signup(db, "rider@example.com", signed_in=user).status_code == 409
+    _assert_unchanged(db, user, UserRole.TOURIST)
+
+
+def test_unverified_email_returns_409(db, make_user, verified_emails):
+    user = make_user("rider@example.com")
+    verified_emails[user.clerk_user_id] = ""
+    response = _signup(db, "rider@example.com", signed_in=user)
+    assert response.status_code == 409
+    assert "verify" in response.json()["detail"]
+    _assert_unchanged(db, user, UserRole.TOURIST)
+
+
+def test_unreachable_clerk_returns_503(db, make_user, monkeypatch):
+    user = make_user("rider@example.com")
+    monkeypatch.setattr(clerk, "get_clerk_verified_email", lambda clerk_id: None)
+    assert _signup(db, "rider@example.com", signed_in=user).status_code == 503
     _assert_unchanged(db, user, UserRole.TOURIST)
 
 
 @pytest.mark.parametrize("role", [UserRole.ADMIN, UserRole.VENDOR])
-def test_staff_accounts_are_never_changed(db, role):
-    user = _user(db, "staff@example.com", role)
+def test_staff_accounts_are_never_changed(db, make_user, role):
+    user = make_user("staff@example.com", role)
     response = _signup(db, "staff@example.com", signed_in=user)
     assert response.status_code == 409
     assert "cannot be registered as a driver" in response.json()["detail"]
@@ -134,7 +175,6 @@ def test_staff_accounts_are_never_changed(db, role):
 
 
 def test_nothing_is_uploaded_for_a_refused_sign_up(db, monkeypatch):
-    _user(db, "rider@example.com")
     uploads = []
     monkeypatch.setattr(auth_api.storage, "put", lambda *a, **k: uploads.append(a))
     response = _client(db).post(
@@ -146,76 +186,52 @@ def test_nothing_is_uploaded_for_a_refused_sign_up(db, monkeypatch):
     assert uploads == []
 
 
-def test_customer_with_own_login_becomes_driver(db, clerk_calls):
-    user = _user(db, "rider@example.com")
-    response = _signup(db, "rider@example.com", signed_in=user)
+def test_customer_with_own_login_becomes_driver(db, make_user, clerk_calls):
+    user = make_user("rider@example.com")
+    response = _signup(db, "Rider@Example.com", signed_in=user)
     assert response.status_code == 201, response.text
     db.refresh(user)
-    assert (user.role, user.full_name) == (UserRole.DRIVER, "New Name")
-    assert clerk_calls == []
+    assert (user.role, user.full_name, user.country) == (UserRole.DRIVER, "New Name", "Sri Lanka")
+    assert clerk_calls == [
+        ("sync", {"clerk_user_id": user.clerk_user_id, "role": "DRIVER", "vendor_status": "pending"})
+    ]
 
 
-def test_new_email_needs_no_login_and_ignores_sent_clerk_id(db, clerk_calls):
-    response = _signup(db, "new@example.com", clerk_user_id="clerk_from_request")
-    assert response.status_code == 201, response.text
-    user = db.execute(select(User).where(User.email == "new@example.com")).scalar_one()
-    assert (user.role, user.clerk_user_id) == (UserRole.DRIVER, "clerk_new")
-    assert len(clerk_calls) == 1
+@pytest.mark.parametrize("previous", [None, "approved", "rejected"])
+def test_new_driver_starts_as_pending(db, make_user, previous):
+    user = make_user("rider@example.com")
+    user.vendor_status = previous
+    db.commit()
+    assert _signup(db, "rider@example.com", signed_in=user).status_code == 201
+    db.refresh(user)
+    assert user.vendor_status == "pending"
 
 
-def test_verified_token_is_resolved_to_its_account(db, monkeypatch):
-    user = _user(db, "rider@example.com")
+def test_brand_new_login_with_no_local_row_can_sign_up(db, verified_emails, monkeypatch):
+    verified_emails["clerk_fresh"] = "fresh@example.com"
+    monkeypatch.setenv("CLERK_SECRET_KEY", "test")
+    monkeypatch.setattr(deps, "_decode_and_verify_clerk_token", lambda token: {"sub": "clerk_fresh"})
     monkeypatch.setattr(
-        deps, "_decode_and_verify_clerk_token",
-        lambda token: {"sub": "clerk_rider", "email": "rider@example.com"},
+        deps, "_fetch_clerk_user",
+        lambda subject: {"email_addresses": [{"id": "e1", "email_address": "fresh@example.com"}]},
     )
     response = _client(db).post(
-        "/auth/driver/signup", data=_form("rider@example.com"), headers={"Authorization": "Bearer test"}
+        "/auth/driver/signup", data=_form("fresh@example.com"), headers={"Authorization": "Bearer test"}
     )
     assert response.status_code == 201, response.text
-    db.refresh(user)
-    assert user.clerk_user_id == "clerk_rider"
+    user = db.execute(select(User).where(User.email == "fresh@example.com")).scalar_one()
+    assert (user.role, user.clerk_user_id) == (UserRole.DRIVER, "clerk_fresh")
 
 
-# --- Clerk accounts with no local row ---
-
-def _nothing_saved(db):
-    assert db.execute(select(Driver)).first() is None
-    assert db.execute(select(User).where(User.email == "clerk.only@example.com")).first() is None
-
-
-@pytest.mark.parametrize("signed_in, status_code", [(False, 401), (True, 409)])
-def test_clerk_account_without_local_row_is_left_alone(db, clerk_calls, monkeypatch, signed_in, status_code):
-    monkeypatch.setattr(clerk, "find_clerk_user_ids", lambda email: ["clerk_owner"])
-    other = _user(db, "other@example.com") if signed_in else None
-    response = _signup(db, "clerk.only@example.com", signed_in=other)
-    assert response.status_code == status_code, response.text
-    assert clerk_calls == []
-    _nothing_saved(db)
-    if other:
-        _assert_unchanged(db, other, UserRole.TOURIST)
-
-
-def test_unreachable_clerk_refuses_a_new_email(db, clerk_calls, monkeypatch):
-    monkeypatch.setattr(clerk, "find_clerk_user_ids", lambda email: None)
-    response = _signup(db, "clerk.only@example.com")
-    assert response.status_code == 503
-    assert clerk_calls == []
-    _nothing_saved(db)
-
-
-def test_account_appearing_during_sign_up_is_left_alone(db, monkeypatch):
-    found = []
-    monkeypatch.setattr(clerk, "create_clerk_user", lambda **kwargs: found.append("clerk_owner"))
-    monkeypatch.setattr(clerk, "find_clerk_user_ids", lambda email: list(found))
-    response = _signup(db, "clerk.only@example.com")
-    assert response.status_code == 401, response.text
-    _nothing_saved(db)
-
-
-def test_existing_clerk_account_is_not_updated_or_linked(monkeypatch):
-    real_create = _REAL_CREATE
-    requests = []
+@pytest.mark.parametrize("verification, expected", [("verified", "a@example.com"), ("unverified", "")])
+def test_only_a_verified_primary_email_is_returned(monkeypatch, verification, expected):
+    account = {
+        "primary_email_address_id": "e1",
+        "email_addresses": [
+            {"id": "e0", "email_address": "other@example.com", "verification": {"status": "verified"}},
+            {"id": "e1", "email_address": "a@example.com", "verification": {"status": verification}},
+        ],
+    }
 
     class FakeClient:
         def __init__(self, *args, **kwargs):
@@ -227,38 +243,33 @@ def test_existing_clerk_account_is_not_updated_or_linked(monkeypatch):
         def __exit__(self, *args):
             return False
 
-        def post(self, url, **kwargs):
-            requests.append("POST")
-            return SimpleNamespace(status_code=422, text="exists", json=lambda: {"errors": "exists"})
-
         def get(self, url, **kwargs):
-            requests.append("GET")
-
-        def patch(self, url, **kwargs):
-            requests.append("PATCH")
+            assert url.endswith("/users/clerk_1")
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: account)
 
     monkeypatch.setattr(clerk.settings, "CLERK_SECRET_KEY", "test")
     monkeypatch.setattr(clerk.httpx, "Client", FakeClient)
-    assert real_create(email="clerk.only@example.com", role="DRIVER", link_existing=False) is None
-    assert requests == ["POST"]
+    assert _REAL_LOOKUP("clerk_1") == expected
 
 
 @pytest.mark.parametrize("field", ["nic_number", "vehicle_plate_number", "luggage"])
-def test_refused_details_create_no_clerk_user(db, clerk_calls, field):
-    assert _signup(db, "first@example.com").status_code == 201
-    clerk_calls.clear()
+def test_refused_details_change_nothing(db, make_user, field):
+    first = make_user("first@example.com")
+    second = make_user("second@example.com")
+    assert _signup(db, "first@example.com", signed_in=first).status_code == 201
     extra = {"nic_number": "NIC-2", "vehicle_plate_number": "CP-2"}
     if field == "luggage":
         extra["luggage_capacities"] = '[{"luggage_size_type_id": "%s", "quantity": 1}]' % uuid4()
     else:
         del extra[field]
-    response = _signup(db, "second@example.com", **extra)
+    response = _signup(db, "second@example.com", signed_in=second, **extra)
     assert response.status_code == 400, response.text
-    assert clerk_calls == []
+    db.refresh(second)
+    assert (second.role, second.full_name) == (UserRole.TOURIST, "Original Name")
 
 
-def test_registered_driver_gets_400(db):
-    user = _user(db, "rider@example.com")
+def test_registered_driver_gets_400(db, make_user):
+    user = make_user("rider@example.com")
     assert _signup(db, "rider@example.com", signed_in=user).status_code == 201
     response = _signup(db, "rider@example.com", signed_in=user)
     assert response.status_code == 400
