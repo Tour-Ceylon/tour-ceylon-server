@@ -103,12 +103,18 @@ class DriverRepository:
         self.db.refresh(driver)
         return driver
 
-    def update_driver_status(self, driver_id: UUID, status: str) -> Optional[Driver]:
+    def update_driver_status(
+        self, driver_id: UUID, status: str, rejection_reason: Optional[str] = None
+    ) -> Optional[Driver]:
         driver = self.get_driver_by_id(driver_id)
         if not driver:
             return None
 
         driver.status = status
+        if status == "rejected":
+            driver.rejection_reason = (rejection_reason or "").strip() or None
+        elif status == "approved":
+            driver.rejection_reason = None
 
         # The portal decides who sits on the "pending approval" screen from the USER's vendor_status,
         # so a driver decision has to be mirrored there. Without this an approved driver stayed

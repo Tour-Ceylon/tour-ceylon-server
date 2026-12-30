@@ -2,11 +2,11 @@ import asyncio
 import os
 import random
 import string
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import List, Optional
 from uuid import UUID
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -14,6 +14,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.models.transportRoute import TransportRoute
 from app.models.vehicleCategory import VehicleCategory
 from app.models.transportBooking import TransportBooking
+from app.models.enum import AssignmentStatus
+from app.core.logging import logger
+from app.services.transport_dispatch import queue_unassignment_email, unassignment_notice
 from app.integrations.geoapify import geoapify_routing_service
 from app.integrations.google_maps import google_maps_service
 from app.integrations.here_routing import here_routing_service
@@ -33,6 +36,12 @@ ALLOWED_TRANSPORT_TRANSITIONS = {
     "completed": set(),
     "cancelled": set(),
 }
+
+# Shown to customers and admins, so it carries no error text.
+REFUND_WARNING = (
+    "The booking is cancelled, but the refund could not be processed automatically. "
+    "Our team needs to follow up on it."
+)
 
 
 class TransportService:
@@ -383,7 +392,12 @@ class TransportService:
     def get_booking_by_id(self, booking_id: UUID) -> Optional[TransportBooking]:
         return self.db.get(TransportBooking, booking_id)
 
-    def update_booking_status(self, booking_id: UUID, status: str) -> Optional[TransportBooking]:
+    def update_booking_status(
+        self,
+        booking_id: UUID,
+        status: str,
+        background_tasks: Optional[BackgroundTasks] = None,
+    ) -> Optional[TransportBooking]:
         db_booking = self.get_booking_by_id(booking_id)
         if not db_booking:
             return None
@@ -411,32 +425,78 @@ class TransportService:
                 except PaymentError as exc:
                     raise HTTPException(status_code=502, detail=exc.detail)
 
+            notice = None
+            if target_status == "cancelled":
+                if db_booking.driver_id is not None:
+                    notice = unassignment_notice(db_booking, db_booking.driver)
+                db_booking.driver_id = None
+                db_booking.assignment_status = AssignmentStatus.UNASSIGNED.value
+
             db_booking.booking_status = target_status
             self.db.commit()
             self.db.refresh(db_booking)
+            queue_unassignment_email(background_tasks, notice)
 
             if paid_notice is not None:
                 from app.payments import notifications as payment_notifications
 
                 payment_notifications.send_paid_notice(paid_notice)
             elif target_status == "cancelled":
-                try:
-                    from app.payments import notifications as payment_notifications
-                    from app.payments import service as payment_service
-                    from app.payments.constants import TargetType, VoidReason
-
-                    release_notice = payment_service.refund_for_target(
-                        self.db,
-                        TargetType.TRANSPORT_BOOKING.value,
-                        db_booking.id,
-                        reason=VoidReason.REJECTED,
-                        full_refund=True,
-                    )
-                    if release_notice is not None:
-                        payment_notifications.send_release_notice(release_notice)
-                except Exception:
-                    pass
+                warning = self._refund_cancelled_booking(db_booking)
+                if warning:
+                    db_booking.refund_warning = warning
         return db_booking
+
+    def _refund_cancelled_booking(self, booking: TransportBooking) -> Optional[str]:
+        """Release or refund the payment. Returns a warning when the money is still with us."""
+        from app.payments import notifications as payment_notifications
+        from app.payments import service as payment_service
+        from app.payments.constants import TargetType, VoidReason
+        from app.payments.repository import PaymentRepository
+
+        booking_id, reference = booking.id, booking.booking_reference
+        target_type = TargetType.TRANSPORT_BOOKING.value
+        try:
+            release_notice = payment_service.refund_for_target(
+                self.db,
+                target_type,
+                booking_id,
+                reason=VoidReason.REJECTED,
+                full_refund=True,
+                raise_on_failure=True,
+            )
+            if release_notice is None:
+                # A failed hold release or an unconfigured gateway returns None instead of raising.
+                payments = PaymentRepository(self.db)
+                if payments.get_held_for_target(target_type, booking_id) or payments.get_succeeded_for_target(
+                    target_type, booking_id
+                ):
+                    raise RuntimeError("The payment is still held or captured")
+        except Exception as exc:
+            self.db.rollback()
+            logger.error("Refund failed for cancelled transport booking %s: %s", reference, exc)
+            self._append_internal_note(
+                booking,
+                f"[{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC] Refund failed when this booking "
+                "was cancelled. Refund it manually.",
+            )
+            return REFUND_WARNING
+
+        if release_notice is not None:
+            try:
+                payment_notifications.send_release_notice(release_notice)
+            except Exception as exc:
+                logger.error("Could not send refund notice for %s: %s", reference, exc)
+        return None
+
+    def _append_internal_note(self, booking: TransportBooking, line: str) -> None:
+        try:
+            booking.internal_notes = f"{(booking.internal_notes or '').rstrip()}\n{line}".lstrip()
+            self.db.commit()
+            self.db.refresh(booking)
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            logger.error("Could not add a note to transport booking %s: %s", booking.booking_reference, exc)
 
     def update_booking_notes(self, booking_id: UUID, notes: str) -> Optional[TransportBooking]:
         db_booking = self.get_booking_by_id(booking_id)
@@ -467,7 +527,12 @@ class TransportService:
             .order_by(TransportBooking.created_at.desc())
         ).scalars().all()
 
-    def cancel_for_customer(self, reference: str, email: str) -> Optional[TransportBooking]:
+    def cancel_for_customer(
+        self,
+        reference: str,
+        email: str,
+        background_tasks: Optional[BackgroundTasks] = None,
+    ) -> Optional[TransportBooking]:
         """Cancel the guest's own transfer. None when reference and email don't match."""
         booking = self.get_booking_by_reference(reference)
         if not booking or (booking.customer_email or "").strip().lower() != (email or "").strip().lower():
@@ -481,7 +546,7 @@ class TransportService:
                 status_code=409,
                 detail="This transfer is already under way. Please contact support to change or cancel it.",
             )
-        return self.update_booking_status(booking.id, "cancelled")
+        return self.update_booking_status(booking.id, "cancelled", background_tasks)
 
     # --- Public API methods ---
 

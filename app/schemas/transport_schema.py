@@ -198,6 +198,11 @@ class TransportBookingDetailResponse(BaseModel):
     class Config:
         from_attributes = True
 
+class TransportBookingStatusResponse(TransportBookingDetailResponse):
+    """Result of a status change or cancellation."""
+    # Set only when the booking was cancelled but its payment could not be refunded.
+    refund_warning: Optional[str] = None
+
 class TransportBookingStatusUpdate(BaseModel):
     booking_status: Literal["pending", "confirmed", "completed", "cancelled"]
 

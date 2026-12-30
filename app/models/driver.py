@@ -70,6 +70,8 @@ class Driver(Base, UUIDMixin, TimestampMixin):
 
     # Status: pending_review | approved | rejected | suspended
     status = Column(String(50), nullable=False, default="pending_review", index=True)
+    # Why the admin rejected the application; cleared on approval.
+    rejection_reason = Column(Text, nullable=True)
 
     # Dispatch & Online Availability
     is_online = Column(Boolean, default=False, nullable=False, index=True)

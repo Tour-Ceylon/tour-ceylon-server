@@ -10,6 +10,7 @@ from app.models.enum import AssignmentStatus, DriverStatus
 from app.models.transportBooking import TransportBooking
 from app.repositories.driver_trip_repository import DriverTripRepository
 from app.services.driver_note_service import DriverNoteService
+from app.services.transport_dispatch import CLOSED_BOOKING_STATUSES
 from app.schemas.driver_trip_schema import (
     DriverAvailabilityResponse,
     DriverDailyEarningItem,
@@ -47,6 +48,15 @@ class DriverTripService:
                 detail=f"Driver account is currently in '{driver.status}' status and cannot perform this action",
             )
         return driver
+
+    @staticmethod
+    def _ensure_booking_open(booking: TransportBooking) -> None:
+        booking_state = (booking.booking_status or "").lower()
+        if booking_state in CLOSED_BOOKING_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"This booking is {booking_state}, so the trip can no longer be changed.",
+            )
 
     def get_availability(self, user_id: UUID) -> DriverAvailabilityResponse:
         driver = self._resolve_driver(user_id)
@@ -158,6 +168,8 @@ class DriverTripService:
                 detail="Trip booking not found or not assigned to this driver",
             )
 
+        self._ensure_booking_open(booking)
+
         if booking.assignment_status != AssignmentStatus.ASSIGNED.value:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -185,6 +197,8 @@ class DriverTripService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Trip booking not found or not assigned to this driver",
             )
+
+        self._ensure_booking_open(booking)
 
         if booking.assignment_status != AssignmentStatus.ASSIGNED.value:
             raise HTTPException(
@@ -246,6 +260,8 @@ class DriverTripService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Trip booking not found or not assigned to this driver",
             )
+
+        self._ensure_booking_open(booking)
 
         current_status = booking.assignment_status
         allowed_next = ALLOWED_TRANSITIONS.get(current_status, [])

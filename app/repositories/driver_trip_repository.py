@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.models.driver import Driver, TripDeclineReason
 from app.models.enum import AssignmentStatus
 from app.models.transportBooking import TransportBooking
+from app.services.transport_dispatch import CLOSED_BOOKING_STATUSES
 
 
 class DriverTripRepository:
@@ -45,7 +46,8 @@ class DriverTripRepository:
             return (
                 query.filter(
                     TransportBooking.driver_id == driver_id,
-                    TransportBooking.assignment_status == AssignmentStatus.ASSIGNED.value
+                    TransportBooking.assignment_status == AssignmentStatus.ASSIGNED.value,
+                    TransportBooking.booking_status.notin_(CLOSED_BOOKING_STATUSES),
                 )
                 .order_by(TransportBooking.assigned_at.desc(), TransportBooking.travel_date.asc())
                 .all()
@@ -59,7 +61,8 @@ class DriverTripRepository:
                         AssignmentStatus.EN_ROUTE.value,
                         AssignmentStatus.ARRIVED.value,
                         AssignmentStatus.IN_PROGRESS.value,
-                    ])
+                    ]),
+                    TransportBooking.booking_status.notin_(CLOSED_BOOKING_STATUSES),
                 )
                 .order_by(TransportBooking.travel_date.asc(), TransportBooking.pickup_time.asc())
                 .all()
