@@ -254,6 +254,56 @@ def test_supplied_coordinates_are_used_before_names():
     assert by_coordinates == by_name
 
 
+QUICK_PICKS = {
+    "Colombo Bandaranaike Airport (CMB)": "cmb",
+    "Colombo Fort / City Centre": "colombo fort",
+    "Kandy City": "kandy",
+    "Galle Fort / Beach": "galle fort",
+    "Ella Town": "ella",
+    "Negombo Beach / City": "negombo",
+    "Bentota Beach Resort": "bentota",
+    "Hikkaduwa Beach": "hikkaduwa",
+    "Mirissa Beach": "mirissa",
+    "Weligama Bay": "weligama",
+    "Sigiriya Rock / Dambulla": "sigiriya",
+    "Nuwara Eliya Town": "nuwara eliya",
+    "Yala National Park": "yala national park",
+}
+
+
+@pytest.mark.parametrize("label, key", [
+    *QUICK_PICKS.items(),
+    ("Bandaranaike International Airport, Colombo", "cmb"),
+    ("CMB Airport, Colombo", "cmb"),
+    ("Katunayake Airport", "cmb"),
+])
+def test_quick_picks_and_airport_names_resolve(label, key):
+    assert resolve_location(label) == KNOWN_LOCATIONS[key]
+
+
+@pytest.mark.parametrize("ends", [("pickup", "destination"), ("pickup",), ("destination",)])
+def test_local_estimate_with_coordinates(client, category, ends):
+    kandy = {"pickup": "colombo fort", "destination": "kandy"}
+    coords = {}
+    for end in ends:
+        coords[f"{end}_lat"], coords[f"{end}_lng"] = (str(v) for v in KNOWN_LOCATIONS[kandy[end]])
+    names = {f"{end}_location": "Unlisted Place" for end in ends}
+    assert _quote(client, **names, **coords)["distance_km"] == _quote(client)["distance_km"]
+
+
+@pytest.mark.parametrize("field, value", [
+    ("pickup_lat", "0"), ("pickup_lng", "1000"), ("destination_lat", "51.5"), ("destination_lng", "-0.1"),
+])
+@pytest.mark.parametrize("path", ["quote", "bookings"])
+def test_coordinates_outside_sri_lanka_return_422(client, db, category, path, field, value):
+    response = client.post(f"/transport/{path}", json=_payload(category, **{field: value}))
+    assert response.status_code == 422, response.text
+    error = response.json()["detail"][0]
+    assert error["loc"] == ["body", field]
+    assert error["msg"] == "Value error, Coordinates must be within Sri Lanka."
+    assert db.execute(select(TransportBooking)).first() is None
+
+
 # --- Cart ---
 
 def test_cart_transfer_line_creates_no_transfer_booking(db, category):

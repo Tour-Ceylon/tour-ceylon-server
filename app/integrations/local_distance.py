@@ -5,10 +5,17 @@ from typing import Dict, Optional, Tuple
 
 Location = Tuple[float, float]
 
+AIRPORT: Location = (7.1808, 79.8841)
+
 KNOWN_LOCATIONS: Dict[str, Location] = {
-    "colombo bandaranaike airport": (7.1808, 79.8841),
-    "cmb": (7.1808, 79.8841),
-    "bandaranaike international airport": (7.1808, 79.8841),
+    "colombo bandaranaike airport": AIRPORT,
+    "colombo bandaranaike international airport": AIRPORT,
+    "bandaranaike international airport": AIRPORT,
+    "bandaranaike airport": AIRPORT,
+    "katunayake airport": AIRPORT,
+    "colombo airport": AIRPORT,
+    "cmb airport": AIRPORT,
+    "cmb": AIRPORT,
     "colombo fort": (6.9344, 79.8428),
     "colombo city centre": (6.9170, 79.8636),
     "colombo": (6.9271, 79.8612),
@@ -25,6 +32,7 @@ KNOWN_LOCATIONS: Dict[str, Location] = {
     "mirissa": (5.9483, 80.4716),
     "weligama": (5.9750, 80.4297),
     "sigiriya": (7.9570, 80.7603),
+    "sigiriya rock dambulla": (7.9570, 80.7603),
     "dambulla": (7.8731, 80.6511),
     "nuwara eliya": (6.9497, 80.7891),
     "yala national park": (6.3725, 81.5207),
@@ -66,6 +74,9 @@ def resolve_location(value: str) -> Optional[Location]:
 
     # Whole words only, so a short place name never matches inside a longer one.
     matches = [key for key in KNOWN_LOCATIONS if _contains_words(normalized, key)]
+    # An address often names the city next to the airport: the airport is the place meant.
+    if any(KNOWN_LOCATIONS[key] == AIRPORT for key in matches):
+        return AIRPORT
     # "colombo" is dropped when "colombo fort" also matched.
     specific = [
         key for key in matches
