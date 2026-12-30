@@ -16,6 +16,13 @@ from app.models.enum import AssignmentStatus, DriverStatus
 from app.models.transportBooking import TransportBooking
 from app.models.user import User
 from app.services.driver_note_service import DriverNoteService
+from app.services.transport_dispatch import (
+    CLOSED_BOOKING_STATUSES,
+    ensure_booking_can_take_driver,
+    ensure_driver_fits_booking,
+    queue_unassignment_email,
+    unassignment_notice,
+)
 from app.schemas.admin.transport_booking_schema import (
     AdminAssignDriverRequest,
     AdminAssignedDriverInfo,
@@ -167,8 +174,13 @@ def list_admin_transport_bookings(
         )
     )
 
+    # Cancelled and completed bookings are unassigned too, but none of them needs a driver.
+    still_open = TransportBooking.booking_status.notin_(CLOSED_BOOKING_STATUSES)
+
     if assignment_status:
         query = query.filter(TransportBooking.assignment_status == assignment_status)
+        if assignment_status == AssignmentStatus.UNASSIGNED.value:
+            query = query.filter(still_open)
 
     if booking_status:
         query = query.filter(TransportBooking.booking_status == booking_status)
@@ -191,7 +203,8 @@ def list_admin_transport_bookings(
 
     # Calculate status breakdown counts across the full dataset
     unassigned_count = db.query(func.count(TransportBooking.id)).filter(
-        TransportBooking.assignment_status == AssignmentStatus.UNASSIGNED.value
+        TransportBooking.assignment_status == AssignmentStatus.UNASSIGNED.value,
+        still_open,
     ).scalar() or 0
 
     assigned_count = db.query(func.count(TransportBooking.id)).filter(
@@ -341,6 +354,13 @@ def assign_driver_to_booking(
             detail=f"Driver is currently in '{driver.status}' status and must be approved before being assigned trips.",
         )
 
+    ensure_booking_can_take_driver(booking)
+    ensure_driver_fits_booking(db, booking, driver)
+
+    previous_notice = None
+    if booking.driver_id is not None and booking.driver_id != driver.id:
+        previous_notice = unassignment_notice(booking, booking.driver)
+
     booking.driver_id = driver.id
     booking.driver = driver
     booking.assignment_status = AssignmentStatus.ASSIGNED.value
@@ -350,6 +370,7 @@ def assign_driver_to_booking(
     db.commit()
     db.refresh(booking)
 
+    queue_unassignment_email(background_tasks, previous_notice)
     # Dispatch custom email notifications to Driver and Customer in background
     background_tasks.add_task(_send_driver_assignment_notification_task, booking, driver)
     background_tasks.add_task(_send_customer_driver_assigned_task, booking, driver)

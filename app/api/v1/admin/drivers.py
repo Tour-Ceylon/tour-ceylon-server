@@ -9,10 +9,10 @@ from app.models.enum import UserRole
 from app.models.user import User
 from app.schemas.driver_schema import (
     DriverAvatarSubmissionResponse,
-    DriverListResponse,
+    AdminDriverListResponse,
+    AdminDriverResponse,
     DriverProfileChangeReject,
     DriverProfileChangeResponse,
-    DriverResponse,
     DriverStatusUpdate,
 )
 from app.services.driver_avatar_service import DriverAvatarService
@@ -33,7 +33,7 @@ def require_driver_admin(current_user: User = Depends(get_current_user)) -> User
     return current_user
 
 
-@router.get("", response_model=DriverListResponse)
+@router.get("", response_model=AdminDriverListResponse)
 def list_drivers(
     status: Optional[str] = Query(None, description="Filter by status: pending_review, approved, rejected, suspended"),
     search: Optional[str] = Query(None, description="Search by name, email, NIC, or plate number"),
@@ -47,7 +47,7 @@ def list_drivers(
     return service.list_drivers(status=status, search=search, is_online=is_online, page=page, per_page=per_page)
 
 
-@router.get("/{driver_id}", response_model=DriverResponse)
+@router.get("/{driver_id}", response_model=AdminDriverResponse)
 def get_driver(
     driver_id: UUID,
     _: User = Depends(require_driver_admin),
@@ -57,7 +57,7 @@ def get_driver(
     return service.get_driver_by_id(driver_id)
 
 
-@router.patch("/{driver_id}/status", response_model=DriverResponse)
+@router.patch("/{driver_id}/status", response_model=AdminDriverResponse)
 def update_driver_status(
     driver_id: UUID,
     payload: DriverStatusUpdate,
@@ -65,7 +65,7 @@ def update_driver_status(
     service: DriverService = Depends(get_driver_service),
 ):
     """Update driver verification status (pending_review, approved, rejected, suspended)."""
-    return service.update_driver_status(driver_id, payload.status.value)
+    return service.update_driver_status(driver_id, payload.status.value, payload.rejection_reason)
 
 
 @router.post("/{driver_id}/avatar/approve", response_model=DriverAvatarSubmissionResponse)
@@ -110,7 +110,7 @@ def reject_profile_change(
     return DriverProfileChangeService(db).reject(driver_id, admin, payload.reason)
 
 
-@router.post("/{driver_id}/approve", response_model=DriverResponse)
+@router.post("/{driver_id}/approve", response_model=AdminDriverResponse)
 def approve_driver(
     driver_id: UUID,
     _: User = Depends(require_driver_admin),
@@ -120,7 +120,7 @@ def approve_driver(
     return service.update_driver_status(driver_id, "approved")
 
 
-@router.post("/{driver_id}/reject", response_model=DriverResponse)
+@router.post("/{driver_id}/reject", response_model=AdminDriverResponse)
 def reject_driver(
     driver_id: UUID,
     _: User = Depends(require_driver_admin),
@@ -130,7 +130,7 @@ def reject_driver(
     return service.update_driver_status(driver_id, "rejected")
 
 
-@router.post("/{driver_id}/suspend", response_model=DriverResponse)
+@router.post("/{driver_id}/suspend", response_model=AdminDriverResponse)
 def suspend_driver(
     driver_id: UUID,
     _: User = Depends(require_driver_admin),
@@ -140,7 +140,7 @@ def suspend_driver(
     return service.update_driver_status(driver_id, "suspended")
 
 
-@router.get("/by-user/{user_id}", response_model=DriverResponse)
+@router.get("/by-user/{user_id}", response_model=AdminDriverResponse)
 def get_driver_by_user(
     user_id: UUID,
     _: User = Depends(require_driver_admin),
@@ -152,4 +152,4 @@ def get_driver_by_user(
     fetch the corresponding driver record (documents, vehicle, status, etc.)
     without a separate search round-trip.
     """
-    return service.get_driver_by_user_id(user_id)
+    return service.get_driver_by_user_id(user_id, for_admin=True)

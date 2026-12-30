@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, Response
 from sqlalchemy.orm import Session
 from typing import List
 from uuid import UUID
@@ -13,6 +13,7 @@ from app.schemas.transport_schema import (
     VehicleCategoryResponse,
     TransportBookingDetailResponse,
     TransportBookingStatusUpdate,
+    TransportBookingStatusResponse,
     TransportBookingNotesUpdate
 )
 
@@ -116,16 +117,17 @@ async def get_transport_booking(
         )
     return booking
 
-@router.patch("/bookings/{booking_id}/status", response_model=TransportBookingDetailResponse)
+@router.patch("/bookings/{booking_id}/status", response_model=TransportBookingStatusResponse)
 async def update_booking_status(
     booking_id: UUID,
     payload: TransportBookingStatusUpdate,
+    background_tasks: BackgroundTasks,
     service: TransportService = Depends(get_transport_service)
 ):
     """
     Update the status of a transport booking.
     """
-    updated = service.update_booking_status(booking_id, payload.booking_status)
+    updated = service.update_booking_status(booking_id, payload.booking_status, background_tasks)
     if not updated:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -186,6 +186,11 @@ class DriverResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class AdminDriverResponse(DriverResponse):
+    """A driver as admins see them."""
+    rejection_reason: Optional[str] = None
+
+
 class DriverProfileUpdate(BaseModel):
     base_location: Optional[str] = None
     languages_spoken: Optional[List[str]] = None
@@ -206,3 +211,7 @@ class DriverListResponse(BaseModel):
     page: int
     per_page: int
     total_pages: int
+
+
+class AdminDriverListResponse(DriverListResponse):
+    drivers: List[AdminDriverResponse]

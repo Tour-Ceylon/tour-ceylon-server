@@ -20,6 +20,7 @@ from app.schemas.transport_schema import (
     TransportLocationSuggestion,
     TransportBookingDetailResponse,
     TransportBookingCancelRequest,
+    TransportBookingStatusResponse,
 )
 
 router = APIRouter()
@@ -186,14 +187,15 @@ def list_my_transport_bookings(
     return service.list_bookings_for_customer(current_user.id, current_user.email)
 
 
-@router.post("/bookings/{booking_reference}/cancel", response_model=TransportBookingDetailResponse, response_model_exclude={"internal_notes"})
+@router.post("/bookings/{booking_reference}/cancel", response_model=TransportBookingStatusResponse, response_model_exclude={"internal_notes"})
 def cancel_my_transport_booking(
     booking_reference: str,
     body: TransportBookingCancelRequest,
+    background_tasks: BackgroundTasks,
     service: TransportService = Depends(get_transport_service),
 ):
     """FLOW-6: the guest cancels their own transfer. The email used to book must match."""
-    booking = service.cancel_for_customer(booking_reference, body.email)
+    booking = service.cancel_for_customer(booking_reference, body.email, background_tasks)
     if not booking:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No transfer found for that reference and email")
     return booking

@@ -7,18 +7,20 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 from app.models.enum import UserRole, AssignmentStatus
 from app.models.transportBooking import TransportBooking
+from app.services.transport_dispatch import CLOSED_BOOKING_STATUSES
 from app.models.user import User
 from app.repositories.driver_repository import DriverRepository
 from app.services.driver_avatar_service import DriverAvatarService
 from app.services.driver_profile_change_service import DriverProfileChangeService
 from app.schemas.driver_schema import (
     DriverAvatarSubmissionResponse,
-    DriverListResponse,
     DriverProfileChangeResponse,
     DriverProfileChangeSubmit,
     DriverLuggageCapacityResponseItem,
     DriverProfileUpdate,
     DriverResponse,
+    AdminDriverResponse,
+    AdminDriverListResponse,
     DriverSignupRequest,
     LuggageSizeTypeResponse,
     VehicleModelPresetResponse,
@@ -78,6 +80,7 @@ class DriverService:
                         AssignmentStatus.ARRIVED.value,
                         AssignmentStatus.IN_PROGRESS.value,
                     ]),
+                    TransportBooking.booking_status.notin_(CLOSED_BOOKING_STATUSES),
                 )
                 .scalar()
             )
@@ -230,23 +233,31 @@ class DriverService:
         )
         return self._to_driver_response(driver)
 
-    def get_driver_by_user_id(self, user_id: UUID) -> DriverResponse:
+    def _to_admin_driver_response(self, driver) -> AdminDriverResponse:
+        return AdminDriverResponse(
+            **self._to_driver_response(driver).model_dump(),
+            rejection_reason=driver.rejection_reason,
+        )
+
+    def get_driver_by_user_id(self, user_id: UUID, *, for_admin: bool = False) -> DriverResponse:
         driver = self.repo.get_driver_by_user_id(user_id)
         if not driver:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Driver profile not found.",
             )
+        if for_admin:
+            return self._to_admin_driver_response(driver)
         return self._to_driver_response(driver)
 
-    def get_driver_by_id(self, driver_id: UUID) -> DriverResponse:
+    def get_driver_by_id(self, driver_id: UUID) -> AdminDriverResponse:
         driver = self.repo.get_driver_by_id(driver_id)
         if not driver:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Driver not found.",
             )
-        return self._to_driver_response(driver)
+        return self._to_admin_driver_response(driver)
 
     def update_driver_profile(self, user_id: UUID, data: DriverProfileUpdate) -> DriverResponse:
         driver = self.repo.get_driver_by_user_id(user_id)
@@ -260,14 +271,16 @@ class DriverService:
         DriverProfileChangeService(self.db).submit(user_id, proposal)
         return self._to_driver_response(self.repo.get_driver_by_user_id(user_id))
 
-    def update_driver_status(self, driver_id: UUID, status: str) -> DriverResponse:
-        driver = self.repo.update_driver_status(driver_id, status)
+    def update_driver_status(
+        self, driver_id: UUID, status: str, rejection_reason: Optional[str] = None
+    ) -> AdminDriverResponse:
+        driver = self.repo.update_driver_status(driver_id, status, rejection_reason)
         if not driver:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Driver not found.",
             )
-        return self._to_driver_response(driver)
+        return self._to_admin_driver_response(driver)
 
     def list_drivers(
         self,
@@ -276,11 +289,11 @@ class DriverService:
         is_online: Optional[bool] = None,
         page: int = 1,
         per_page: int = 20,
-    ) -> DriverListResponse:
+    ) -> AdminDriverListResponse:
         skip = (page - 1) * per_page
         drivers, total = self.repo.list_drivers(status=status, search=search, is_online=is_online, skip=skip, limit=per_page)
-        return DriverListResponse(
-            drivers=[self._to_driver_response(d) for d in drivers],
+        return AdminDriverListResponse(
+            drivers=[self._to_admin_driver_response(d) for d in drivers],
             total=total,
             page=page,
             per_page=per_page,

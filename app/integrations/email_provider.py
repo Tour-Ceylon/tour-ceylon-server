@@ -1487,6 +1487,55 @@ Travel Ready Tours Dispatch Team
             logger.error("Failed to send driver assignment notification for %s: %s", getattr(booking, "booking_reference", "unknown"), str(e))
             return False
 
+    def send_transport_driver_unassigned_email(
+        self,
+        *,
+        to_email: str,
+        driver_name: str,
+        booking_reference: str,
+        travel_date: any,
+        pickup_time: any,
+        pickup_location: str,
+        destination_location: str,
+    ) -> bool:
+        """Tell a driver they are no longer on a trip (cancelled or reassigned)."""
+        travel_date_str = travel_date.strftime('%B %d, %Y') if hasattr(travel_date, 'strftime') else str(travel_date)
+        pickup_time_str = pickup_time.strftime('%I:%M %p') if hasattr(pickup_time, 'strftime') else str(pickup_time)
+        rows = [
+            ("Trip Reference", booking_reference),
+            ("Travel Date", travel_date_str),
+            ("Pickup Time", pickup_time_str),
+            ("Pickup Location", pickup_location),
+            ("Destination", destination_location),
+        ]
+        message = "You have been unassigned from the trip below. Please do not travel to the pickup."
+        details = "\n".join(f"{label}: {value}" for label, value in rows)
+        plain_body = f"""Dear {driver_name},
+
+{message}
+
+{details}
+
+{self._support_contact_line()}
+
+Travel Ready Tours Dispatch Team
+"""
+        content_html = f"""
+          <p style="margin:0 0 18px;font-size:16px;line-height:1.8;">Dear {_escape_html(driver_name)},</p>
+          <p style="margin:0 0 18px;font-size:15px;line-height:1.9;">{message}</p>
+          {_render_table(rows)}
+          <p style="margin:24px 0 0;font-size:14px;line-height:1.8;color:#6b6257;">{_escape_html(self._support_contact_line())}</p>
+        """
+        return self._send_branded_email(
+            to_email=to_email,
+            subject=f"You have been unassigned from trip {booking_reference}",
+            overline="Travel Ready Tours • Driver Dispatch",
+            title=f"Trip Unassigned - {booking_reference}",
+            plain_body=plain_body,
+            content_html=content_html,
+            log_label="driver unassigned email",
+        )
+
     def send_transport_driver_assigned_customer_email(self, booking: any, driver: any) -> bool:
         """Send driver assignment & vehicle info email to the customer"""
         if not self.smtp_configured:
