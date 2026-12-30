@@ -473,11 +473,7 @@ class BookingInquiryService:
             total=total,
             currency=db_inquiry.currency,
             paymentMethod=db_inquiry.payment_method,
-            payment_status=(
-                _preloaded_payment_statuses.get(db_inquiry.id)
-                if _preloaded_payment_statuses is not None
-                else self._latest_payment_status(db_inquiry.id)
-            ),
+            payment_status=self._latest_payment_status(db_inquiry.id),
         )
 
     def cancel_for_customer(self, reference: str, email: str) -> Optional[BookingInquiryPublicView]:
