@@ -5,14 +5,13 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status, BackgroundTasks, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ValidationError
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db, require_role
 from app.core.logging import logger
 from app.core.rate_limit import enforce_public_booking_rate_limit, get_client_ip
 from app.models.bookingInquiry import BookingInquiry
 from app.models.enum import InquiryStatus, UserRole
-from app.models.transportBooking import TransportBooking
 from app.schemas.booking_inquiry_schema import (
     BookingInquiryPublicView,
     InquiryCancelRequest,
@@ -26,10 +25,6 @@ from app.schemas.booking_inquiry_schema import (
 )
 from app.services.booking_inquiry_service import get_booking_inquiry_service
 from app.integrations.email_provider import email_provider
-from app.api.v1.transport import (
-    send_transport_notification_email,
-    send_transport_customer_confirmation_email,
-)
 
 router = APIRouter()
 
@@ -168,22 +163,6 @@ async def create_booking_inquiry(
                 background_tasks.add_task(send_inquiry_notification_email, detailed_inquiry)  # Business team
                 background_tasks.add_task(send_customer_confirmation_email, detailed_inquiry)  # Customer
                 background_tasks.add_task(send_vendor_notification_emails, detailed_inquiry)  # Listing vendor(s)
-
-        # Dispatch transport-specific emails for any auto-provisioned transport bookings
-        for provisioned in getattr(service, "last_provisioned_transports", []):
-            try:
-                tb = (
-                    db.query(TransportBooking)
-                    .options(joinedload(TransportBooking.vehicle_category))
-                    .filter(TransportBooking.id == provisioned.id)
-                    .first()
-                )
-                if tb:
-                    background_tasks.add_task(send_transport_notification_email, tb)
-                    background_tasks.add_task(send_transport_customer_confirmation_email, tb)
-                    logger.info("Queued transport emails for provisioned booking %s", tb.booking_reference)
-            except Exception as t_err:
-                logger.error("Failed to queue transport emails: %s", t_err)
 
         logger.info(f"Booking inquiry created successfully: {inquiry_response.reference}")
 

@@ -1,5 +1,4 @@
 from datetime import date
-from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status, BackgroundTasks
 from sqlalchemy.orm import Session
@@ -125,8 +124,7 @@ def create_transport_booking(
     3. Sends a confirmation email to the customer (background task)
     4. Returns the booking reference and status
     """
-    # The client sends the quoted prices, so check what we can verify here and
-    # return a specific 4xx instead of letting it fall into the generic 500 below.
+    # Return a specific 4xx for what the customer can fix, not the generic 500 below.
     category = transport_service.get_category(booking_data.vehicle_category_id)
     if not category or not category.is_active:
         raise HTTPException(
@@ -148,20 +146,6 @@ def create_transport_booking(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="The pickup date has already passed. Please choose a future date."
         )
-    # Re-derive fare from vehicle category rate card (SRV-PRC-03)
-    dist = Decimal(str(booking_data.distance_km))
-    expected_route_price = category.base_fare + (dist * category.price_per_km)
-    if expected_route_price < category.minimum_fare:
-        expected_route_price = category.minimum_fare
-
-    if abs(booking_data.route_price - expected_route_price) > Decimal("1.00"):
-        # Enforce server-side rate card
-        booking_data.base_fare = category.base_fare
-        booking_data.price_per_km = category.price_per_km
-        booking_data.route_price = expected_route_price
-        booking_data.total_price = expected_route_price + booking_data.extra_charges
-
-
     try:
         booking = transport_service.create_booking(booking_data)
 
@@ -180,8 +164,12 @@ def create_transport_booking(
             id=booking.id,
             booking_reference=booking.booking_reference,
             booking_status=booking.booking_status,
-            payment_status=booking.payment_status
+            payment_status=booking.payment_status,
+            total_price=booking.total_price,
+            currency=booking.currency,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error creating transport booking: {str(e)}")
         raise HTTPException(

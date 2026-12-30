@@ -1,10 +1,12 @@
+import asyncio
 import os
 import random
 import string
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import List, Optional
 from uuid import UUID
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -37,22 +39,25 @@ class TransportService:
     def __init__(self, db: Session):
         self.db = db
 
-    async def get_estimates(self, request: TransportEstimateRequest) -> TransportEstimateResponse:
-        origin_coordinates = self._request_coordinates(
-            request.pickup_lat,
-            request.pickup_lng,
-        )
-        destination_coordinates = self._request_coordinates(
-            request.destination_lat,
-            request.destination_lng,
-        )
+    async def get_distance_info(
+        self,
+        pickup_location: str,
+        destination_location: str,
+        pickup_lat: Optional[Decimal] = None,
+        pickup_lng: Optional[Decimal] = None,
+        destination_lat: Optional[Decimal] = None,
+        destination_lng: Optional[Decimal] = None,
+    ) -> Optional[dict]:
+        """Distance and duration for a route, shared by quoting and booking so both price alike."""
+        origin_coordinates = self._request_coordinates(pickup_lat, pickup_lng)
+        destination_coordinates = self._request_coordinates(destination_lat, destination_lng)
 
-        # 1. Get distance and duration: cache -> Google Maps -> HERE Routing -> Geoapify -> local estimate.
+        # Get distance and duration: cache -> Google Maps -> HERE Routing -> Geoapify -> local estimate.
         distance_info = None
         if origin_coordinates and destination_coordinates:
             distance_info = self._get_cached_route(
-                request.pickup_location,
-                request.destination_location,
+                pickup_location,
+                destination_location,
                 origin_coordinates,
                 destination_coordinates,
             )
@@ -74,8 +79,8 @@ class TransportService:
                 )
             if distance_info:
                 self._cache_route(
-                    request.pickup_location,
-                    request.destination_location,
+                    pickup_location,
+                    destination_location,
                     origin_coordinates,
                     destination_coordinates,
                     distance_info,
@@ -83,33 +88,58 @@ class TransportService:
 
         if not distance_info:
             distance_info = await google_maps_service.get_distance_matrix(
-                request.pickup_location,
-                request.destination_location,
+                pickup_location,
+                destination_location,
             )
 
         if not distance_info:
             distance_info = await here_routing_service.get_distance_matrix(
-                request.pickup_location,
-                request.destination_location,
+                pickup_location,
+                destination_location,
             )
 
         if not distance_info:
             distance_info = await geoapify_routing_service.get_distance_matrix(
-                request.pickup_location,
-                request.destination_location,
+                pickup_location,
+                destination_location,
             )
 
         if not distance_info:
             distance_info = estimate_distance_matrix(
-                request.pickup_location,
-                request.destination_location,
+                pickup_location,
+                destination_location,
+                origin_coordinates,
+                destination_coordinates,
             )
-        
+
+        if not distance_info:
+            return None
+
+        # Two decimals is what the database and the route cache keep.
+        return {**distance_info, "distance_km": round(float(distance_info["distance_km"]), 2)}
+
+    @staticmethod
+    def _route_price(category: VehicleCategory, distance_km: float) -> Decimal:
+        """base_fare + distance * price_per_km, never below the minimum fare."""
+        price = category.base_fare + (Decimal(str(distance_km)) * category.price_per_km)
+        price = max(price, category.minimum_fare)
+        return Decimal(price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    async def get_estimates(self, request: TransportEstimateRequest) -> TransportEstimateResponse:
+        # 1. Get distance and duration.
+        distance_info = await self.get_distance_info(
+            request.pickup_location,
+            request.destination_location,
+            request.pickup_lat,
+            request.pickup_lng,
+            request.destination_lat,
+            request.destination_lng,
+        )
         if not distance_info:
             raise ValueError("Could not calculate distance between locations")
 
         distance_km = distance_info["distance_km"]
-        
+
         # 2. Fetch active vehicle categories
         categories = self.db.execute(
             select(VehicleCategory).filter(VehicleCategory.is_active == True).order_by(VehicleCategory.sort_order)
@@ -117,12 +147,7 @@ class TransportService:
 
         estimates = []
         for cat in categories:
-            # Pricing logic: base_fare + (distance * price_per_km)
-            route_price = cat.base_fare + (Decimal(str(distance_km)) * cat.price_per_km)
-            
-            # Ensure minimum fare
-            if route_price < cat.minimum_fare:
-                route_price = cat.minimum_fare
+            route_price = self._route_price(cat, distance_km)
 
             # TODO: Add logic for airport/night surcharges if applicable
             surcharges = Decimal("0.00")
@@ -160,26 +185,33 @@ class TransportService:
         # Generate unique booking reference
         reference = self._generate_reference()
 
-        # Server-side authoritative pricing (SRV-PRC-03)
+        # Server-side authoritative pricing (SRV-PRC-03): distance and prices sent by the caller are ignored.
         cat = self.get_category(booking_data.vehicle_category_id)
-        if cat:
-            dist = Decimal(str(booking_data.distance_km))
-            expected_route = cat.base_fare + (dist * cat.price_per_km)
-            if expected_route < cat.minimum_fare:
-                expected_route = cat.minimum_fare
-            base_fare = cat.base_fare
-            price_per_km = cat.price_per_km
-            route_price = expected_route
-            extra = Decimal(str(booking_data.extra_charges or 0))
-            total_price = route_price + extra
-            currency = cat.currency
-        else:
-            base_fare = booking_data.base_fare
-            price_per_km = booking_data.price_per_km
-            route_price = booking_data.route_price
-            extra = booking_data.extra_charges
-            total_price = booking_data.total_price
-            currency = booking_data.currency
+        if not cat:
+            raise HTTPException(
+                status_code=400,
+                detail="This vehicle is no longer available. Please choose another vehicle.",
+            )
+        # Called from a sync route (worker thread), so there is no running event loop here.
+        distance_info = asyncio.run(
+            self.get_distance_info(
+                booking_data.pickup_location,
+                booking_data.destination_location,
+                booking_data.pickup_lat,
+                booking_data.pickup_lng,
+                booking_data.destination_lat,
+                booking_data.destination_lng,
+            )
+        )
+        if not distance_info:
+            raise HTTPException(
+                status_code=400,
+                detail="We could not work out the distance for this route. "
+                "Please choose the pickup and destination from the suggestions.",
+            )
+        route_price = self._route_price(cat, distance_info["distance_km"])
+        # Surcharges are not charged yet.
+        extra = Decimal("0.00")
 
         db_booking = TransportBooking(
             booking_reference=reference,
@@ -199,8 +231,8 @@ class TransportService:
             destination_lat=booking_data.destination_lat,
             destination_lng=booking_data.destination_lng,
             
-            distance_km=booking_data.distance_km,
-            estimated_duration_minutes=booking_data.estimated_duration_minutes,
+            distance_km=Decimal(str(distance_info["distance_km"])),
+            estimated_duration_minutes=distance_info["duration_minutes"],
             
             travel_date=booking_data.travel_date,
             pickup_time=booking_data.pickup_time,
@@ -209,12 +241,12 @@ class TransportService:
             luggage_count=booking_data.luggage_count,
             special_requests=booking_data.special_requests,
             
-            base_fare=base_fare,
-            price_per_km=price_per_km,
+            base_fare=cat.base_fare,
+            price_per_km=cat.price_per_km,
             route_price=route_price,
             extra_charges=extra,
-            total_price=total_price,
-            currency=currency,
+            total_price=route_price + extra,
+            currency=cat.currency,
             
             booking_status="pending",
             payment_status="unpaid"

@@ -64,16 +64,30 @@ def resolve_location(value: str) -> Optional[Location]:
     if normalized in KNOWN_LOCATIONS:
         return KNOWN_LOCATIONS[normalized]
 
-    for key, location in KNOWN_LOCATIONS.items():
-        if key in normalized or normalized in key:
-            return location
+    # Whole words only, so a short place name never matches inside a longer one.
+    matches = [key for key in KNOWN_LOCATIONS if _contains_words(normalized, key)]
+    # "colombo" is dropped when "colombo fort" also matched.
+    specific = [
+        key for key in matches
+        if not any(key != other and _contains_words(other, key) for other in matches)
+    ]
+    # Two different places in one address is a guess, so give no result.
+    locations = {KNOWN_LOCATIONS[key] for key in specific}
+    return locations.pop() if len(locations) == 1 else None
 
-    return None
+
+def _contains_words(text: str, words: str) -> bool:
+    return re.search(rf"(?<![a-z0-9]){re.escape(words)}(?![a-z0-9])", text) is not None
 
 
-def estimate_distance_matrix(origin: str, destination: str) -> Optional[dict]:
-    origin_location = resolve_location(origin)
-    destination_location = resolve_location(destination)
+def estimate_distance_matrix(
+    origin: str,
+    destination: str,
+    origin_coordinates: Optional[Location] = None,
+    destination_coordinates: Optional[Location] = None,
+) -> Optional[dict]:
+    origin_location = origin_coordinates or resolve_location(origin)
+    destination_location = destination_coordinates or resolve_location(destination)
     if not origin_location or not destination_location:
         return None
 

@@ -108,8 +108,9 @@ class TransportBookingCreate(BaseModel):
     destination_location: str
     destination_lat: Optional[Decimal] = None
     destination_lng: Optional[Decimal] = None
-    distance_km: Decimal
-    estimated_duration_minutes: int
+    # Accepted from older clients and ignored: the server works these out.
+    distance_km: Optional[Decimal] = None
+    estimated_duration_minutes: Optional[int] = None
 
     # Travel Details
     travel_date: date
@@ -118,19 +119,21 @@ class TransportBookingCreate(BaseModel):
     luggage_count: int = Field(..., ge=0, le=50)
     special_requests: Optional[str] = Field(None, max_length=1000)
 
-    # Pricing (Sent from frontend based on estimate)
-    base_fare: Decimal
-    price_per_km: Decimal
-    route_price: Decimal
-    extra_charges: Decimal
-    total_price: Decimal
-    currency: str
+    # Accepted from older clients and ignored: the server sets the fare.
+    base_fare: Optional[Decimal] = None
+    price_per_km: Optional[Decimal] = None
+    route_price: Optional[Decimal] = None
+    extra_charges: Optional[Decimal] = None
+    total_price: Optional[Decimal] = None
+    currency: Optional[str] = None
 
 class TransportBookingResponse(BaseModel):
     id: UUID
     booking_reference: str
     booking_status: str
     payment_status: str
+    total_price: Decimal
+    currency: str
 
     class Config:
         from_attributes = True
