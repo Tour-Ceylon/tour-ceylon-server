@@ -1,5 +1,3 @@
-from datetime import date
-
 from fastapi import APIRouter, Depends, HTTPException, Request, status, BackgroundTasks
 from sqlalchemy.orm import Session
 from typing import List
@@ -7,6 +5,12 @@ from typing import List
 from app.api.deps import get_current_user
 from app.config.database import get_db
 from app.core.cache import cached_json_response, lazy_db_session
+from app.core.local_time import sri_lanka_today
+from app.core.rate_limit import (
+    enforce_transport_cancel_rate_limit,
+    enforce_transport_lookup_rate_limit,
+    get_proxied_client_ip,
+)
 from app.models.user import User
 from app.core.logging import logger
 from app.services.transport_service import TransportService
@@ -114,10 +118,11 @@ async def get_transport_quote(
 def create_transport_booking(
     booking_data: TransportBookingCreate,
     background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
     transport_service: TransportService = Depends(get_transport_service)
 ):
     """
-    Create a new transport booking.
+    Create a new transport booking for the signed-in user.
 
     This endpoint:
     1. Creates the transport booking record in the database
@@ -142,13 +147,13 @@ def create_transport_booking(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"{category.name} carries up to {category.luggage_capacity} bags."
         )
-    if booking_data.travel_date < date.today():
+    if booking_data.travel_date < sri_lanka_today():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="The pickup date has already passed. Please choose a future date."
         )
     try:
-        booking = transport_service.create_booking(booking_data)
+        booking = transport_service.create_booking(booking_data, user_id=current_user.id)
 
         # Fetch detailed booking (with vehicle category relation) for email templates
         detailed_booking = transport_service.get_booking_by_id(booking.id)
@@ -192,9 +197,11 @@ def cancel_my_transport_booking(
     booking_reference: str,
     body: TransportBookingCancelRequest,
     background_tasks: BackgroundTasks,
+    request: Request,
     service: TransportService = Depends(get_transport_service),
 ):
     """FLOW-6: the guest cancels their own transfer. The email used to book must match."""
+    enforce_transport_cancel_rate_limit(get_proxied_client_ip(request))
     booking = service.cancel_for_customer(booking_reference, body.email, background_tasks)
     if not booking:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No transfer found for that reference and email")
@@ -208,11 +215,13 @@ def cancel_my_transport_booking(
 )
 def get_booking_by_reference(
     booking_reference: str,
+    request: Request,
     service: TransportService = Depends(get_transport_service)
 ):
     """
     Retrieve booking details using the booking reference.
     """
+    enforce_transport_lookup_rate_limit(get_proxied_client_ip(request))
     booking = service.get_booking_by_reference(booking_reference)
     if not booking:
         raise HTTPException(

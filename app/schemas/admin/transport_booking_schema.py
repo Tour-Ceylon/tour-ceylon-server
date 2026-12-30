@@ -116,5 +116,6 @@ class AdminTransportBookingListResponse(BaseModel):
     completed_count: int = 0
     pending_count: int = 0
     cancelled_count: int = 0
+    airport_trip_count: int = 0
     paid_revenue_usd: Decimal = Decimal("0")
     average_fare_usd: Decimal = Decimal("0")

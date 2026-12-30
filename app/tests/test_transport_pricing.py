@@ -2,6 +2,7 @@
 import os
 from datetime import date, time, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -15,6 +16,7 @@ from sqlalchemy.pool import StaticPool
 
 os.environ.setdefault("DATABASE_URL", "sqlite+pysqlite:///:memory:")
 
+from app.api.deps import get_current_user
 from app.api.v1 import transport as transport_api
 from app.config.database import get_db
 from app.integrations.email_provider import email_provider
@@ -97,6 +99,7 @@ def client(db):
     app = FastAPI()
     app.include_router(transport_api.router, prefix="/transport")
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=uuid4())
     return TestClient(app)
 
 

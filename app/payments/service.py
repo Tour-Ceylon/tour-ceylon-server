@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config.settings import settings
+from app.core.local_time import SRI_LANKA_TZ
 from app.models.booking import Booking
 from app.models.bookingInquiry import BookingInquiry
 from app.models.enum import InquiryStatus, PaymentMethod, PaymentTransactionStatus
@@ -140,7 +141,7 @@ class TransportBookingTarget:
         if not booking.travel_date:
             return None
         t = booking.pickup_time or datetime.min.time()
-        return datetime.combine(booking.travel_date, t, tzinfo=timezone.utc)
+        return datetime.combine(booking.travel_date, t, tzinfo=SRI_LANKA_TZ)
 
     def amount_and_currency(self, booking: TransportBooking, db: Session):
         return _two_dp(booking.total_price), (booking.currency or "").upper()
