@@ -129,23 +129,27 @@ def sync_user_metadata_to_clerk(
     except Exception as exc:
         logger.error("Failed to sync metadata to Clerk for user %s: %s", clerk_user_id, str(exc))
         return False
-def find_clerk_user_ids(email: str) -> Optional[List[str]]:
-    """Ids of the Clerk accounts using this email, or None when Clerk could not be asked."""
+def get_clerk_verified_email(clerk_user_id: str) -> Optional[str]:
+    """The account's verified primary email, "" when it has none, or None when Clerk could not be asked."""
     secret_key = settings.CLERK_SECRET_KEY or os.getenv("CLERK_SECRET_KEY")
-    if not secret_key:
-        logger.warning("Clerk secret key is not set; cannot look up accounts.")
+    if not secret_key or not clerk_user_id:
+        logger.warning("Clerk secret key or user id is missing; cannot look up the account.")
         return None
 
     base_url = os.getenv("CLERK_API_URL", "https://api.clerk.com/v1").rstrip("/")
     try:
         with httpx.Client(timeout=10.0) as client:
             response = client.get(
-                f"{base_url}/users",
+                f"{base_url}/users/{clerk_user_id}",
                 headers={"Authorization": f"Bearer {secret_key}"},
-                params={"email_address": [email]},
             )
         response.raise_for_status()
-        return [user["id"] for user in response.json()]
+        account = response.json()
+        primary_id = account.get("primary_email_address_id")
+        for address in account.get("email_addresses") or []:
+            if address.get("id") == primary_id and (address.get("verification") or {}).get("status") == "verified":
+                return address.get("email_address") or ""
+        return ""
     except Exception as exc:
         logger.error("Failed to look up Clerk user: %s", str(exc))
         return None
@@ -159,12 +163,10 @@ def create_clerk_user(
     vendor_status: Optional[str] = None,
     approved_categories: Optional[list] = None,
     company_name: Optional[str] = None,
-    link_existing: bool = True,
 ) -> Optional[str]:
     """
     Creates a user in Clerk via the Clerk Backend API with verified email and returns the clerk_user_id.
-    If the user already exists in Clerk, retrieves their clerk_user_id and syncs metadata,
-    unless link_existing is False: then the existing account is left alone and None is returned.
+    If the user already exists in Clerk, retrieves their clerk_user_id and syncs metadata.
     """
     secret_key = settings.CLERK_SECRET_KEY or os.getenv("CLERK_SECRET_KEY")
     if not secret_key:
@@ -247,8 +249,6 @@ def create_clerk_user(
 
             # If user already exists, lookup by email
             logger.warning("Clerk user creation response %s: %s", response.status_code, response.text)
-            if not link_existing:
-                return None
             lookup_res = client.get(
                 f"{base_url}/users",
                 headers={"Authorization": f"Bearer {secret_key}"},

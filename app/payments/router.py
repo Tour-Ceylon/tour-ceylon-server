@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_optional_user, require_role
 from app.config.database import get_db
+from app.config.settings import settings
 from app.core.rate_limit import (
     enforce_payment_link_rate_limit,
     enforce_payment_notify_rate_limit,

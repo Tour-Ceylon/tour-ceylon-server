@@ -41,7 +41,7 @@ def create_user(
     """Create a user (admin only).
 
     SEC-5: this used to be open to anyone and took a plaintext password. People now register through
-    Clerk's own sign-up and then call /users/apply-vendor (vendors) or /auth/driver/signup (drivers).
+    Clerk's own sign-up and then, signed in, call /users/apply-vendor (vendors) or /auth/driver/signup (drivers).
     """
     
     # Check if user with email already exists

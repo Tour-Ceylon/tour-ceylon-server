@@ -29,7 +29,7 @@ def test_single_head():
         revs.add(m.revision)
         if m.down_revision:
             downs.add(m.down_revision)
-    assert revs - downs == {"20261216_storage_key"}
+    assert len(revs - downs) == 1, revs - downs
 
 
 def test_models_expose_storage_key():

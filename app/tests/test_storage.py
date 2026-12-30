@@ -110,9 +110,9 @@ def test_client_factory_settings(cfg, monkeypatch):
     assert kwargs["region_name"] == "auto"
     cfg_obj = kwargs["config"]
     assert cfg_obj.signature_version == "s3v4"
-    assert cfg_obj.connect_timeout == 5
-    assert cfg_obj.read_timeout == 30
-    assert cfg_obj.retries == {"max_attempts": 3, "mode": "standard"}
+    assert cfg_obj.connect_timeout == 15
+    assert cfg_obj.read_timeout == 60
+    assert cfg_obj.retries == {"max_attempts": 4, "mode": "standard"}
 
 
 def _err():

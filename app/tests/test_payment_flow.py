@@ -1,5 +1,5 @@
 import os
-from datetime import date, time
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from urllib.parse import urlencode
@@ -347,6 +347,31 @@ def test_status_endpoint_for_guest_and_wrong_email(client, session_factory):
     assert ok.status_code == 200 and ok.json()["status"] == "initiated"
     assert client.get(url, params={"email": "eve@example.com"}).status_code == 404
     assert client.get(url).status_code == 404
+
+
+def test_pending_status_checks_payhere_when_api_keys_are_set(client, session_factory, monkeypatch):
+    monkeypatch.setattr(settings, "PAYHERE_APP_ID", "app-id")
+    monkeypatch.setattr(settings, "PAYHERE_APP_SECRET", "app-secret")
+    searched = []
+    monkeypatch.setattr(
+        PayHereProvider,
+        "search_payment",
+        lambda self, order_id: searched.append(order_id) or SimpleNamespace(
+            found=False, status=None, status_code=None, provider_payment_id=None
+        ),
+    )
+    booking = make_booking(session_factory)
+    data = start_checkout(client, booking)
+    with session_factory() as db:
+        payment = db.execute(select(Payment)).scalar_one()
+        payment.created_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+
+    res = client.get(f"/api/v1/payments/{data['payment_id']}/status", params={"email": booking.email})
+
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "initiated"
+    assert len(searched) == 1
 
 
 def test_status_endpoint_for_admin(client, session_factory, current_user):

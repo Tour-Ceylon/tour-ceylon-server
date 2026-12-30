@@ -138,57 +138,54 @@ class DriverService:
         items = self.repo.get_vehicle_model_presets()
         return [VehicleModelPresetResponse.model_validate(item) for item in items]
 
-    def check_signup_account(self, email: str, current_user: Optional[User]) -> Optional[User]:
-        """Return the account that may become a driver, or None when the email is new.
+    def check_signup_account(self, email: str, current_user: Optional[User]) -> User:
+        """Return the signed-in account that may become a driver.
 
-        An existing account is only changed for its own signed-in owner, and
-        admin and vendor accounts are never changed.
+        The sign-up email must be that account's own verified email, and admin and
+        vendor accounts are never changed.
         """
-        matches = (
-            self.db.query(User)
-            .filter(func.lower(User.email) == (email or "").strip().lower())
-            .all()
-        )
-        # A login can exist in Clerk before it has a row here.
-        clerk_ids = []
-        if not matches:
-            from app.core.auth.clerk import find_clerk_user_ids
-
-            clerk_ids = find_clerk_user_ids((email or "").strip())
-            if clerk_ids is None:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="We could not verify this email address right now. Please try again shortly.",
-                )
-            if not clerk_ids:
-                return None
         if current_user is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="An account with this email already exists. Please sign in to it to register as a driver.",
+                detail="Please sign in, or create an account and verify your email, to register as a driver.",
             )
-        owner = next((user for user in matches if user.id == current_user.id), None)
-        if owner is None and current_user.clerk_user_id in clerk_ids:
-            owner = current_user
-        if owner is None:
+        if current_user.role not in (UserRole.TOURIST, UserRole.DRIVER):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="This email belongs to a different account. Please sign in with that account to register as a driver.",
+                detail="This account cannot be registered as a driver. Please use a different account.",
             )
-        if owner.role not in (UserRole.TOURIST, UserRole.DRIVER):
+
+        # The verified email comes from Clerk.
+        from app.core.auth.clerk import get_clerk_verified_email
+
+        own_email = get_clerk_verified_email(current_user.clerk_user_id)
+        if own_email is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="We could not verify your email address right now. Please try again shortly.",
+            )
+        if not own_email:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="This account cannot be registered as a driver. Please use a different email address.",
+                detail="Please verify the email address on your account, then register as a driver.",
             )
-        if owner.role == UserRole.DRIVER and self.repo.get_driver_by_user_id(owner.id):
+
+        wanted = (email or "").strip().lower()
+        holders = self.db.query(User.id).filter(func.lower(User.email) == wanted).all()
+        if own_email.strip().lower() != wanted or (holders and current_user.id not in [row.id for row in holders]):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Please register with the email address of the account you are signed in to.",
+            )
+        if current_user.role == UserRole.DRIVER and self.repo.get_driver_by_user_id(current_user.id):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="A driver with this email already exists.",
             )
-        return owner
+        return current_user
 
     def signup_driver(self, data: DriverSignupRequest, current_user: Optional[User] = None) -> DriverResponse:
-        existing_user = self.check_signup_account(data.email, current_user)
+        user = self.check_signup_account(data.email, current_user)
 
         # Check NIC uniqueness
         if self.repo.get_driver_by_nic(data.nic_number):
@@ -214,47 +211,23 @@ class DriverService:
                     detail="One of the luggage sizes is not recognised. Please reload the page and try again.",
                 )
 
-        # Every check is done before a Clerk account is created.
-        clerk_id = None
-        if not existing_user:
-            try:
-                from app.core.auth.clerk import create_clerk_user
-                clerk_id = create_clerk_user(
-                    email=data.email,
-                    password=data.password,
-                    full_name=data.full_name,
-                    role="DRIVER",
-                    vendor_status="pending",
-                    company_name=f"{data.vehicle_make} {data.vehicle_model}".strip() if data.vehicle_make else None,
-                    link_existing=False,
-                )
-            except Exception:
-                pass
-            if not clerk_id:
-                # Creation also fails when the account appeared meanwhile, so look again.
-                existing_user = self.check_signup_account(data.email, current_user)
-
-        if existing_user:
-            user = existing_user
-            user.role = UserRole.DRIVER
-            user.full_name = data.full_name
-            user.business_profile = {"phone": data.phone}
-        else:
-            # Never taken from the request.
-            user = User(
-                clerk_user_id=clerk_id,
-                email=data.email,
-                full_name=data.full_name,
-                country=data.country or "Sri Lanka",
-                role=UserRole.DRIVER,
-                is_active=True,
-                business_profile={"phone": data.phone},
-            )
-            self.db.add(user)
-            self.db.flush()
+        user.role = UserRole.DRIVER
+        # The portal reads approval state from the user, so it starts over with the new driver.
+        user.vendor_status = "pending"
+        user.full_name = data.full_name
+        user.business_profile = {"phone": data.phone}
+        if not user.country:
+            user.country = data.country or "Sri Lanka"
 
         # Create driver profile
         driver = self.repo.create_driver(user=user, data=data)
+
+        # Front ends also read the role from Clerk; a failure here is logged and ignored.
+        from app.core.auth.clerk import sync_user_metadata_to_clerk
+
+        sync_user_metadata_to_clerk(
+            clerk_user_id=user.clerk_user_id, role=UserRole.DRIVER.value, vendor_status=user.vendor_status
+        )
         return self._to_driver_response(driver)
 
     def get_driver_by_user_id(self, user_id: UUID) -> DriverResponse:
