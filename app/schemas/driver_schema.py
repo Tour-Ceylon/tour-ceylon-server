@@ -48,7 +48,6 @@ class DriverSignupRequest(BaseModel):
     email: EmailStr
     phone: str
     password: Optional[str] = None
-    clerk_user_id: Optional[str] = None
     country: Optional[str] = "Sri Lanka"
 
     # Vehicle Information

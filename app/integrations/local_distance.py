@@ -5,10 +5,17 @@ from typing import Dict, Optional, Tuple
 
 Location = Tuple[float, float]
 
+AIRPORT: Location = (7.1808, 79.8841)
+
 KNOWN_LOCATIONS: Dict[str, Location] = {
-    "colombo bandaranaike airport": (7.1808, 79.8841),
-    "cmb": (7.1808, 79.8841),
-    "bandaranaike international airport": (7.1808, 79.8841),
+    "colombo bandaranaike airport": AIRPORT,
+    "colombo bandaranaike international airport": AIRPORT,
+    "bandaranaike international airport": AIRPORT,
+    "bandaranaike airport": AIRPORT,
+    "katunayake airport": AIRPORT,
+    "colombo airport": AIRPORT,
+    "cmb airport": AIRPORT,
+    "cmb": AIRPORT,
     "colombo fort": (6.9344, 79.8428),
     "colombo city centre": (6.9170, 79.8636),
     "colombo": (6.9271, 79.8612),
@@ -25,6 +32,7 @@ KNOWN_LOCATIONS: Dict[str, Location] = {
     "mirissa": (5.9483, 80.4716),
     "weligama": (5.9750, 80.4297),
     "sigiriya": (7.9570, 80.7603),
+    "sigiriya rock dambulla": (7.9570, 80.7603),
     "dambulla": (7.8731, 80.6511),
     "nuwara eliya": (6.9497, 80.7891),
     "yala national park": (6.3725, 81.5207),
@@ -64,16 +72,33 @@ def resolve_location(value: str) -> Optional[Location]:
     if normalized in KNOWN_LOCATIONS:
         return KNOWN_LOCATIONS[normalized]
 
-    for key, location in KNOWN_LOCATIONS.items():
-        if key in normalized or normalized in key:
-            return location
+    # Whole words only, so a short place name never matches inside a longer one.
+    matches = [key for key in KNOWN_LOCATIONS if _contains_words(normalized, key)]
+    # An address often names the city next to the airport: the airport is the place meant.
+    if any(KNOWN_LOCATIONS[key] == AIRPORT for key in matches):
+        return AIRPORT
+    # "colombo" is dropped when "colombo fort" also matched.
+    specific = [
+        key for key in matches
+        if not any(key != other and _contains_words(other, key) for other in matches)
+    ]
+    # Two different places in one address is a guess, so give no result.
+    locations = {KNOWN_LOCATIONS[key] for key in specific}
+    return locations.pop() if len(locations) == 1 else None
 
-    return None
+
+def _contains_words(text: str, words: str) -> bool:
+    return re.search(rf"(?<![a-z0-9]){re.escape(words)}(?![a-z0-9])", text) is not None
 
 
-def estimate_distance_matrix(origin: str, destination: str) -> Optional[dict]:
-    origin_location = resolve_location(origin)
-    destination_location = resolve_location(destination)
+def estimate_distance_matrix(
+    origin: str,
+    destination: str,
+    origin_coordinates: Optional[Location] = None,
+    destination_coordinates: Optional[Location] = None,
+) -> Optional[dict]:
+    origin_location = origin_coordinates or resolve_location(origin)
+    destination_location = destination_coordinates or resolve_location(destination)
     if not origin_location or not destination_location:
         return None
 

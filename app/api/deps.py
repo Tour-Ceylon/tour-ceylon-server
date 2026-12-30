@@ -506,6 +506,20 @@ def get_current_user(
     return user
 
 
+def get_optional_user(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User | None:
+    """Signed-in user if a valid Clerk token is sent, otherwise None (guest)."""
+    if not credentials:
+        return None
+    try:
+        claims = _decode_and_verify_clerk_token(credentials.credentials)
+        return _resolve_local_user(db=db, claims=claims)
+    except HTTPException:
+        return None
+
+
 def get_current_user_with_sync(
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
     db: Session = Depends(get_db),

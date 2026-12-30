@@ -1,8 +1,21 @@
-from pydantic import BaseModel, EmailStr, Field
-from typing import List, Literal, Optional
+from pydantic import AfterValidator, BaseModel, EmailStr, Field
+from typing import Annotated, List, Literal, Optional
 from datetime import date, time
 from decimal import Decimal
 from uuid import UUID
+
+# Sri Lanka's bounding box with a margin of roughly 30 to 40 km.
+def _within(low: str, high: str):
+    def check(value: Optional[Decimal]) -> Optional[Decimal]:
+        if value is not None and not Decimal(low) <= value <= Decimal(high):
+            raise ValueError("Coordinates must be within Sri Lanka.")
+        return value
+
+    return AfterValidator(check)
+
+
+Latitude = Annotated[Optional[Decimal], _within("5.5", "10.2")]
+Longitude = Annotated[Optional[Decimal], _within("79.2", "82.3")]
 
 # Vehicle Category Schema
 class VehicleCategoryBase(BaseModel):
@@ -54,10 +67,10 @@ class TransportEstimateRequest(BaseModel):
     destination_location: str
     travel_date: date
     pickup_time: time
-    pickup_lat: Optional[Decimal] = None
-    pickup_lng: Optional[Decimal] = None
-    destination_lat: Optional[Decimal] = None
-    destination_lng: Optional[Decimal] = None
+    pickup_lat: Latitude = None
+    pickup_lng: Longitude = None
+    destination_lat: Latitude = None
+    destination_lng: Longitude = None
 
 class TransportLocationSuggestion(BaseModel):
     label: str
@@ -103,13 +116,14 @@ class TransportBookingCreate(BaseModel):
 
     # Route Details
     pickup_location: str
-    pickup_lat: Optional[Decimal] = None
-    pickup_lng: Optional[Decimal] = None
+    pickup_lat: Latitude = None
+    pickup_lng: Longitude = None
     destination_location: str
-    destination_lat: Optional[Decimal] = None
-    destination_lng: Optional[Decimal] = None
-    distance_km: Decimal
-    estimated_duration_minutes: int
+    destination_lat: Latitude = None
+    destination_lng: Longitude = None
+    # Accepted from older clients and ignored: the server works these out.
+    distance_km: Optional[Decimal] = None
+    estimated_duration_minutes: Optional[int] = None
 
     # Travel Details
     travel_date: date
@@ -118,19 +132,21 @@ class TransportBookingCreate(BaseModel):
     luggage_count: int = Field(..., ge=0, le=50)
     special_requests: Optional[str] = Field(None, max_length=1000)
 
-    # Pricing (Sent from frontend based on estimate)
-    base_fare: Decimal
-    price_per_km: Decimal
-    route_price: Decimal
-    extra_charges: Decimal
-    total_price: Decimal
-    currency: str
+    # Accepted from older clients and ignored: the server sets the fare.
+    base_fare: Optional[Decimal] = None
+    price_per_km: Optional[Decimal] = None
+    route_price: Optional[Decimal] = None
+    extra_charges: Optional[Decimal] = None
+    total_price: Optional[Decimal] = None
+    currency: Optional[str] = None
 
 class TransportBookingResponse(BaseModel):
     id: UUID
     booking_reference: str
     booking_status: str
     payment_status: str
+    total_price: Decimal
+    currency: str
 
     class Config:
         from_attributes = True
