@@ -1,3 +1,4 @@
+import hmac
 import os
 import time
 from collections import defaultdict, deque
@@ -21,6 +22,22 @@ def get_client_ip(request: Request) -> str:
     if real_ip and real_ip.strip():
         return real_ip.strip()
     return request.client.host if request.client else "unknown"
+
+
+def get_proxied_client_ip(request: Request) -> str:
+    """Client IP as reported by our own web proxy when it proves itself with the shared secret.
+
+    Without PROXY_SHARED_SECRET, or a matching X-Proxy-Secret header, this is get_client_ip.
+    """
+    secret = os.getenv("PROXY_SHARED_SECRET", "").strip()
+    sent = request.headers.get("x-proxy-secret")
+    # Compared as bytes: compare_digest rejects non-ASCII text. Header text is latin-1 decoded.
+    if secret and sent and hmac.compare_digest(sent.encode("latin-1"), secret.encode("utf-8")):
+        client_ip = (request.headers.get("x-client-ip") or "").strip()
+        # 45 characters is the longest written IPv6 address.
+        if client_ip and len(client_ip) <= 45:
+            return client_ip
+    return get_client_ip(request)
 
 
 class InMemoryRateLimiter:
@@ -124,4 +141,28 @@ def enforce_public_booking_rate_limit(client_ip: str) -> None:
         key=f"booking:create:{client_ip}",
         limit=int(os.getenv("PUBLIC_BOOKING_RATE_LIMIT", "15")),
         window_seconds=int(os.getenv("PUBLIC_BOOKING_RATE_WINDOW_SECONDS", "60")),
+    )
+
+
+_transport_lookup_limiter = InMemoryRateLimiter()
+
+
+def enforce_transport_lookup_rate_limit(client_ip: str) -> None:
+    """Rate limit transfer lookup by reference per IP."""
+    _transport_lookup_limiter.check(
+        key=f"transport:lookup:{client_ip}",
+        limit=int(os.getenv("TRANSPORT_LOOKUP_RATE_LIMIT", "30")),
+        window_seconds=int(os.getenv("TRANSPORT_LOOKUP_RATE_WINDOW_SECONDS", "60")),
+    )
+
+
+_transport_cancel_limiter = InMemoryRateLimiter()
+
+
+def enforce_transport_cancel_rate_limit(client_ip: str) -> None:
+    """Rate limit guest transfer cancellation per IP."""
+    _transport_cancel_limiter.check(
+        key=f"transport:cancel:{client_ip}",
+        limit=int(os.getenv("TRANSPORT_CANCEL_RATE_LIMIT", "10")),
+        window_seconds=int(os.getenv("TRANSPORT_CANCEL_RATE_WINDOW_SECONDS", "60")),
     )

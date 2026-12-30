@@ -23,6 +23,7 @@ PROTECTED_ROUTES = {
     ("POST", "/api/v1/users/"),
     ("GET", "/api/v1/booking-inquiries/me"),
     ("GET", "/api/v1/transport/bookings/me"),
+    ("POST", "/api/v1/transport/bookings"),
     ("GET", "/api/v1/booking-inquiries/"),
     ("GET", "/api/v1/booking-inquiries/{inquiry_id}"),
     ("GET", "/api/v1/booking-inquiries/email/{email}"),

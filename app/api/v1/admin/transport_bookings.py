@@ -242,6 +242,16 @@ def list_admin_transport_bookings(
         TransportBooking.booking_status != "cancelled",
     ).scalar() or 0
 
+    airport_trip_count = db.query(func.count(TransportBooking.id)).filter(
+        or_(
+            *(
+                column.ilike(f"%{word}%")
+                for column in (TransportBooking.pickup_location, TransportBooking.destination_location)
+                for word in ("airport", "cmb")
+            )
+        )
+    ).scalar() or 0
+
     notes_by_booking = DriverNoteService(db).for_bookings([b.id for b in bookings])
 
     return AdminTransportBookingListResponse(
@@ -256,6 +266,7 @@ def list_admin_transport_bookings(
         completed_count=completed_count,
         pending_count=pending_count,
         cancelled_count=cancelled_count,
+        airport_trip_count=airport_trip_count,
         paid_revenue_usd=paid_revenue_usd,
         average_fare_usd=round(average_fare_usd, 2),
     )

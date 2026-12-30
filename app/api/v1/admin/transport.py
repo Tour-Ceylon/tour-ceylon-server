@@ -1,4 +1,5 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, Response
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing import List
 from uuid import UUID
@@ -6,6 +7,7 @@ from uuid import UUID
 from app.api.v1.admin.drivers import require_driver_admin
 from app.config.database import get_db
 from app.core.cache import invalidate_namespaces
+from app.core.logging import logger
 from app.services.transport_service import TransportService
 from app.schemas.transport_schema import (
     VehicleCategoryCreate,
@@ -28,6 +30,21 @@ router = APIRouter(
 def get_transport_service(db: Session = Depends(get_db)) -> TransportService:
     return TransportService(db)
 
+SLUG_TAKEN = "A vehicle category with this slug already exists. Please choose another slug."
+
+def _category_save_error(
+    service: TransportService, exc: Exception, action: str, slug: str | None, category_id: UUID | None = None
+) -> HTTPException:
+    """Turn a failed save into a response that carries no database error text."""
+    service.db.rollback()
+    if isinstance(exc, IntegrityError) and slug is not None and service.category_slug_taken(slug, category_id):
+        return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SLUG_TAKEN)
+    logger.error("Failed to %s vehicle category: %s", action, exc)
+    return HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=f"Failed to {action} vehicle category",
+    )
+
 @router.post("/categories", response_model=VehicleCategoryResponse, status_code=status.HTTP_201_CREATED)
 async def create_vehicle_category(
     payload: VehicleCategoryCreate,
@@ -41,10 +58,7 @@ async def create_vehicle_category(
         invalidate_namespaces("transport")
         return created
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create vehicle category: {str(e)}"
-        )
+        raise _category_save_error(service, e, "create", payload.slug)
 
 @router.get("/categories", response_model=List[VehicleCategoryResponse])
 async def list_vehicle_categories(
@@ -64,7 +78,10 @@ async def update_vehicle_category(
     """
     Update a vehicle category.
     """
-    updated = service.update_category(category_id, payload.model_dump(exclude_unset=True))
+    try:
+        updated = service.update_category(category_id, payload.model_dump(exclude_unset=True))
+    except Exception as e:
+        raise _category_save_error(service, e, "update", payload.slug, category_id)
     if not updated:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

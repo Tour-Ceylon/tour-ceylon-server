@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
+from app.core.local_time import sri_lanka_date, sri_lanka_today
 from app.models.driver import Driver
 from app.models.enum import AssignmentStatus, DriverStatus
 from app.models.transportBooking import TransportBooking
@@ -280,7 +281,7 @@ class DriverTripService:
 
     def get_earnings(self, user_id: UUID, period: str = "today") -> DriverEarningsResponse:
         driver = self._resolve_driver(user_id)
-        today = date.today()
+        today = sri_lanka_today()
 
         if period == "today":
             start_date = today
@@ -297,13 +298,6 @@ class DriverTripService:
             period = "today"
 
         all_completed_trips = self.repo.get_completed_trips_in_date_range(driver.id)
-
-        def _to_local_date(val) -> date:
-            if isinstance(val, datetime):
-                return val.astimezone().date() if val.tzinfo else val.date()
-            elif isinstance(val, date):
-                return val
-            return today
 
         # Build daily buckets for chart
         daily_map: Dict[str, Dict] = {}
@@ -323,40 +317,21 @@ class DriverTripService:
         period_trip_count = 0
 
         for trip in all_completed_trips:
-            # Determine effective completion date with timezone awareness
-            comp_date = None
-            if trip.driver_responded_at:
-                comp_date = _to_local_date(trip.driver_responded_at)
-            elif trip.updated_at:
-                comp_date = _to_local_date(trip.updated_at)
-            elif trip.travel_date:
-                comp_date = _to_local_date(trip.travel_date)
-
-            if not comp_date:
-                comp_date = today
-
-            # Check if this completed trip belongs in the requested period
-            is_in_period = False
-            if period == "today":
-                if comp_date == today or trip.travel_date == today or (trip.travel_date >= today and trip.updated_at and trip.updated_at.date() == today) or (trip.assignment_status == AssignmentStatus.COMPLETED.value and trip.updated_at and trip.updated_at.date() == today):
-                    is_in_period = True
+            # driver_responded_at is the completion time only once the driver has completed the trip;
+            # before that it holds the acknowledgement. Otherwise (completed by an admin) use the trip date.
+            if trip.assignment_status == AssignmentStatus.COMPLETED.value and trip.driver_responded_at:
+                comp_date = sri_lanka_date(trip.driver_responded_at)
             else:
-                if start_date <= comp_date <= end_date or (trip.travel_date and start_date <= trip.travel_date <= end_date):
-                    is_in_period = True
-                elif trip.updated_at and start_date <= trip.updated_at.date() <= end_date:
-                    is_in_period = True
-                elif comp_date >= start_date:
-                    is_in_period = True
+                comp_date = trip.travel_date
 
-            if is_in_period:
+            if start_date <= comp_date <= end_date:
                 fare = Decimal(str(trip.total_price or 0))
                 total_earnings += fare
                 period_trip_count += 1
 
-                bucket_key = comp_date.isoformat() if comp_date.isoformat() in daily_map else today.isoformat()
-                if bucket_key in daily_map:
-                    daily_map[bucket_key]["earnings"] += fare
-                    daily_map[bucket_key]["trip_count"] += 1
+                bucket = daily_map[comp_date.isoformat()]
+                bucket["earnings"] += fare
+                bucket["trip_count"] += 1
 
         daily_items = [
             DriverDailyEarningItem(

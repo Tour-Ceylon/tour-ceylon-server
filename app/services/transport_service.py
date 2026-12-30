@@ -1,8 +1,8 @@
 import asyncio
 import os
-import random
+import secrets
 import string
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import List, Optional
 from uuid import UUID
@@ -134,6 +134,24 @@ class TransportService:
         price = max(price, category.minimum_fare)
         return Decimal(price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
+    @classmethod
+    def _fare(
+        cls,
+        category: VehicleCategory,
+        distance_km: float,
+        pickup_location: str,
+        destination_location: str,
+        pickup_time: time,
+    ) -> tuple[Decimal, Decimal]:
+        """(route price, surcharges) for a trip. Quoting and booking both use this."""
+        surcharges = Decimal("0.00")
+        if any("airport" in place.lower() for place in (pickup_location, destination_location)):
+            surcharges += category.airport_surcharge or 0
+        # Night: pickup from 22:00 up to, but not including, 06:00.
+        if pickup_time.hour >= 22 or pickup_time.hour < 6:
+            surcharges += category.night_surcharge or 0
+        return cls._route_price(category, distance_km), surcharges.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
     async def get_estimates(self, request: TransportEstimateRequest) -> TransportEstimateResponse:
         # 1. Get distance and duration.
         distance_info = await self.get_distance_info(
@@ -156,11 +174,9 @@ class TransportService:
 
         estimates = []
         for cat in categories:
-            route_price = self._route_price(cat, distance_km)
-
-            # TODO: Add logic for airport/night surcharges if applicable
-            surcharges = Decimal("0.00")
-            
+            route_price, surcharges = self._fare(
+                cat, distance_km, request.pickup_location, request.destination_location, request.pickup_time
+            )
             total_price = route_price + surcharges
 
             estimates.append(VehicleEstimate(
@@ -190,7 +206,7 @@ class TransportService:
     async def search_locations(self, query: str):
         return await geoapify_routing_service.search_locations(query)
 
-    def create_booking(self, booking_data: TransportBookingCreate, user_id: Optional[str] = None) -> TransportBooking:
+    def create_booking(self, booking_data: TransportBookingCreate, user_id: Optional[UUID] = None) -> TransportBooking:
         # Generate unique booking reference
         reference = self._generate_reference()
 
@@ -218,9 +234,13 @@ class TransportService:
                 detail="We could not work out the distance for this route. "
                 "Please choose the pickup and destination from the suggestions.",
             )
-        route_price = self._route_price(cat, distance_info["distance_km"])
-        # Surcharges are not charged yet.
-        extra = Decimal("0.00")
+        route_price, extra = self._fare(
+            cat,
+            distance_info["distance_km"],
+            booking_data.pickup_location,
+            booking_data.destination_location,
+            booking_data.pickup_time,
+        )
 
         db_booking = TransportBooking(
             booking_reference=reference,
@@ -269,7 +289,7 @@ class TransportService:
 
     def _generate_reference(self) -> str:
         timestamp = datetime.now().strftime("%Y%m%d")
-        random_str = ''.join(random.choices(string.ascii_uppercase + string.digits, k=4))
+        random_str = ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(12))
         return f"TR-{timestamp}-{random_str}"
 
     def _request_coordinates(
@@ -356,6 +376,12 @@ class TransportService:
         self.db.commit()
         self.db.refresh(db_cat)
         return db_cat
+
+    def category_slug_taken(self, slug: Optional[str], exclude_id: Optional[UUID] = None) -> bool:
+        query = select(VehicleCategory.id).filter(VehicleCategory.slug == slug)
+        if exclude_id is not None:
+            query = query.filter(VehicleCategory.id != exclude_id)
+        return self.db.execute(query).first() is not None
 
     def get_category(self, category_id: UUID) -> Optional[VehicleCategory]:
         return self.db.get(VehicleCategory, category_id)
